@@ -385,7 +385,7 @@ pub fn value(self: Calc, p: refs.Pos) -> value.Value { self.values.get(p)?.value
 // Formulas run after the ones they read, off a list rather than by recursion: a
 // column of ten thousand running totals is ten thousand deep.
 pub fn run(mut self: Calc, sheet: Sheet, now: Float) {
-    self.seed = (self.seed + (now * 1e6).to_int().to_uint64()) * 0x1E3779B97F4A7C15 | 1
+    self.seed = (self.seed +% (now * 1e6).to_int().to_uint64()) *% 0x1E3779B97F4A7C15 | 1
     let old = self.parsed
     self.parsed = map()
     let mut jobs: List[Job] = []

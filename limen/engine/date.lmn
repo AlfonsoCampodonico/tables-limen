@@ -57,7 +57,7 @@ pub fn civil(serial: Float) -> Option[(Int, Int, Int)] {
 pub fn days_in_month(y: Int, m: Int) -> Int { (serial(y, m + 1, 1) - serial(y, m, 1)).to_int() }
 
 // 0 is Sunday.
-pub fn weekday(serial: Float) -> Int { floor_mod(maths.floor(serial).to_int() - 1, 7) }
+pub fn weekday(serial: Float) -> Int { floor_mod(maths.floor(serial).to_int() -% 1, 7) }
 
 // `Mar`
 pub fn month_name(m: Int) -> Str { months()[m - 1].slice(0, 3) }
