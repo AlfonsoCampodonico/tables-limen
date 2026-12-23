@@ -260,7 +260,11 @@ fn exponent(n: Float) -> Int {
 // The shortest reading of `n` in at most `digits` significant digits, hiding
 // binary rounding noise such as `0.30000000000000004`.
 pub fn general(n: Float, digits: Int) -> Str {
-    if n == 0.0 { return "0" }
+    if n.abs() < 1e15 {
+        // whole, as many are: it has no decimals to look for
+        let whole = n.to_int()
+        if whole.to_float() == n { return "{whole}" }
+    }
     let exp = exponent(n.abs())
     if exp < -7 || exp >= 15 {
         let (mantissa, e) = words.split_once("{n:.{digits.min(6) - 1}e}", "e") ?? ("{n}", "0")

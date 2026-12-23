@@ -79,11 +79,30 @@ fn cell_menu(a: state.App) -> List[ui.Entry[Msg]] {
     ] + deletes(a)
 }
 
-fn colors(title: Str, way: Str, now: Option[tint.Tint]) -> ui.Entry[Msg] {
+fn colors(title: Str, way: Str, all: List[(Str, List[(Str, Str)])], now: Option[tint.Tint]) -> ui.Entry[Msg] {
     let one = |t: tint.Tint| tick(tint.name(t), "{way}:{tint.name(t)}", now == Some(t))
-    let more = tint.hues().with_index().map(|h| ui.Submenu(ui.Menu(h.1.0, tint.steps().with_index().map(|n| tick("{h.1.0} {n.1}", "{way}:{h.1.0} {n.1}", now == Some(tint.Shade(h.0, n.0)))))))
+    let on = match now {
+        Some(tint.Shade(hue, step)) => (hue, step),
+        _ => (-1, -1),
+    }
+    let mut more: List[ui.Entry[Msg]] = []
+    for (hue, h) in all.with_index() {
+        let mut lines: List[ui.Entry[Msg]] = []
+        for (step, n) in h.1.with_index() { lines.push(tick(n.0, n.1, on == (hue, step))) }
+        more.push(ui.Submenu(ui.Menu(h.0, lines)))
+    }
     ui.Submenu(ui.Menu(title, [tick("Default", "{way}:", now.is_none()), ui.Line] + tint.all().map(one) + [ui.Line, one(tint.Black), one(tint.White), ui.Line, ui.Submenu(ui.Menu("More", more))]))
 }
+
+// Each hue, and its shades' names and commands: hundreds, and the menus are
+// made at every change.
+fn shades(way: Str) -> List[(Str, List[(Str, Str)])] { tint.hues().map(|h| (h.0, tint.steps().map(|n| ("{h.0} {n}", "{way}:{h.0} {n}")))) }
+
+@const
+fn text_shades() -> List[(Str, List[(Str, Str)])] { shades("color") }
+
+@const
+fn fill_shades() -> List[(Str, List[(Str, Str)])] { shades("fill") }
 
 fn menus(a: state.App) -> List[ui.Menu[Msg]] {
     let st = a.style()
@@ -126,8 +145,8 @@ fn menus(a: state.App) -> List[ui.Menu[Msg]] {
             tick("Center", "center", st.align == Some(sheet.Center)),
             tick("Align Right", "right", st.align == Some(sheet.Right)),
             ui.Line,
-            colors("Text Color", "color", st.color),
-            colors("Fill Color", "fill", st.fill),
+            colors("Text Color", "color", text_shades(), st.color),
+            colors("Fill Color", "fill", fill_shades(), st.fill),
             ui.Line,
             tick("Automatic", "auto", format == value.Auto),
             tick("Number", "number", format == value.Number),

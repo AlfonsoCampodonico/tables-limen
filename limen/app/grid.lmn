@@ -152,25 +152,27 @@ pub fn edge_at(s: sheet.Sheet, v: View, x: Float) -> Option[Int] {
 // Roughly how wide a line of text is at 13 points in the system's font:
 // enough to tell whether it fits its cell.
 pub fn text_width(s: Str, bold: Bool) -> Float {
+    let wide = widths()
     let mut em = 0.0
-    for c in s.chars() {
-        em = em + match c {
+    for b in s.bytes() { em = em + wide[b] }
+    em * 13.0 * if bold { 1.04 } else { 1.0 }
+}
+
+// How wide each byte of a text is, in ems. A character past ASCII is one em,
+// and its first byte has it all.
+@const
+fn widths() -> List[Float] {
+    (0..<256).map(|b| {
+        if b >= 192 { return 1.0 }
+        if b >= 128 { return 0.0 }
+        match b.to_char() {
             "i" | "j" | "l" | "." | "," | ":" | ";" | "'" | "|" | "!" => 0.29,
             " " | "f" | "t" | "r" | "I" | "(" | ")" | "-" | "/" => 0.38,
             "m" | "w" | "M" | "W" | "%" => 0.92,
             "$" | "#" | "+" | "=" => 0.64,
-            _ => if c >= "0" && c <= "9" {
-                0.64
-            } else if c >= "A" && c <= "Z" {
-                0.70
-            } else if c.len() == 1 {
-                0.59
-            } else {
-                1.0
-            },
+            c => if c >= "0" && c <= "9" { 0.64 } else if c >= "A" && c <= "Z" { 0.70 } else { 0.59 },
         }
-    }
-    em * 13.0 * if bold { 1.04 } else { 1.0 }
+    })
 }
 
 test "a view shows and finds the cells it says" {
