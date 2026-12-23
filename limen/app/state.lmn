@@ -7,6 +7,7 @@ use engine/refs
 use engine/run
 use engine/sheet
 use engine/value
+use ui
 
 fn undo_limit() -> Int { 200 }
 
@@ -69,6 +70,15 @@ pub enum Task {
     Export(Str, Str),
 }
 
+// Some rows of the open table as they were drawn, for these columns and with
+// these of their numbers lit.
+pub struct Block {
+    pub cols: (Int, Int),
+    pub on: (Int, Int),
+    pub cells: ui.Picture,
+    pub numbers: ui.Picture,
+}
+
 pub struct App {
     pub docs: List[store.Doc],
     // Index into `docs` of the table on screen.
@@ -91,6 +101,8 @@ pub struct App {
     // Return goes back to the column a run of Tabs began in.
     pub tab_from: Option[Int],
     pub view: grid.View,
+    // the rows in sight, by the number of their block
+    pub blocks: Map[Int, Block],
     // Milliseconds since 1970, and how far the local time is ahead of UTC.
     // The window keeps them.
     pub now: Int,
@@ -127,6 +139,7 @@ pub fn launch(saved: Option[store.Loaded], now: Int, ahead: Int) -> App {
         hold: Nothing,
         tab_from: None,
         view: grid.View { x: 0.0, y: 0.0, width: 900.0, height: 700.0 },
+        blocks: map(),
         now,
         ahead,
         tasks: [],
@@ -161,6 +174,7 @@ pub fn show(mut self: App, i: Int) {
 
 pub fn recalc(mut self: App) {
     let now = self.serial()
+    self.blocks = map()
     self.calc.run(self.docs[self.open].sheet, now)
 }
 

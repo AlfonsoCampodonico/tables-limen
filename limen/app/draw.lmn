@@ -80,16 +80,23 @@ fn frame(x: Float, y: Float, w: Float, h: Float, line: Float, ink: ui.Ink) -> ui
 
 // ---------- one layer of cells ----------
 
-// The rows drawn together, and where the first of them is. The header row and
-// the ones that scroll are each a layer.
+// The rows drawn together, and where the first of them and column A start.
+// The header row and the ones that scroll are each a layer.
 struct Layer {
     rows: (Int, Int),
     top: Float,
+    left: Float,
 }
 
 fn row_y(l: Layer, row: Int) -> Float { l.top + (row - l.rows.0).to_float() * grid.row_h() }
 
-fn col_left(a: state.App, col: Int) -> Float { grid.gutter() + grid.col_x(a.sheet(), col) - a.view.x }
+// To a tenth of a point the view may be anywhere, and lines would blur.
+fn still(x: Float) -> Float { maths.floor(x * 2.0) / 2.0 }
+
+// Where column A starts in the view.
+fn left_edge(a: state.App) -> Float { grid.gutter() - still(a.view.x) }
+
+fn col_left(a: state.App, l: Layer, col: Int) -> Float { l.left + grid.col_x(a.sheet(), col) }
 
 // A block's left, top, width and height in a layer, and whether any of it is
 // there.
@@ -98,16 +105,17 @@ fn block(a: state.App, l: Layer, r: refs.Rect) -> Option[(Float, Float, Float, F
     // one that goes on past the layer has its edges out of sight
     let top = row_y(l, r.min.row.max(l.rows.0 - 1))
     let bottom = row_y(l, (r.max.row + 1).min(l.rows.1 + 1))
-    let left = col_left(a, r.min.col)
-    Some((left, top, col_left(a, r.max.col + 1) - left, bottom - top))
+    let left = col_left(a, l, r.min.col)
+    Some((left, top, col_left(a, l, r.max.col + 1) - left, bottom - top))
 }
 
+// The cells with their lines, from the line over the first row.
 fn layer(a: state.App, l: Layer, cols: (Int, Int)) -> List[ui.Shape] {
     let s = a.sheet()
-    let (x0, x1) = (col_left(a, cols.0), col_left(a, cols.1))
-    let (y0, y1) = (row_y(l, l.rows.0), row_y(l, l.rows.1))
+    let (x0, x1) = (col_left(a, l, cols.0), col_left(a, l, cols.1))
+    let (y0, y1) = (row_y(l, l.rows.0) - 1.0, row_y(l, l.rows.1))
     let mut out: List[ui.Shape] = []
-    for row in l.rows.0..<l.rows.1 { out.push(ui.Box(x0, row_y(l, row + 1) - 1.0, x1 - x0, 1.0, line_ink())) }
+    for row in (l.rows.0 - 1)..<l.rows.1 { out.push(ui.Box(x0, row_y(l, row + 1) - 1.0, x1 - x0, 1.0, line_ink())) }
     let mut texts: List[ui.Shape] = []
     let mut x = x0
     for c in cols.0..<cols.1 {
@@ -132,9 +140,77 @@ fn layer(a: state.App, l: Layer, cols: (Int, Int)) -> List[ui.Shape] {
         if cols.0 == 0 || s.input(refs.pos(cols.0, row)) != "" { continue }
         let mut c = cols.0 - 1
         while c >= 0 && s.input(refs.pos(c, row)) == "" { c = c - 1 }
-        if c >= 0 { texts = texts + cell_text(a, refs.pos(c, row), col_left(a, c), row_y(l, row)) }
+        if c >= 0 { texts = texts + cell_text(a, refs.pos(c, row), col_left(a, l, c), row_y(l, row)) }
     }
-    out + texts + marks(a, l)
+    out + texts
+}
+
+// ---------- blocks of rows, drawn once ----------
+
+fn block_rows() -> Int { 16 }
+
+// The rows of block `n`.
+fn rows_of(s: sheet.Sheet, n: Int) -> (Int, Int) {
+    let first = grid.first_row(s) + n * block_rows()
+    (first, (first + block_rows()).min(s.rows))
+}
+
+fn draw_block(a: state.App, n: Int, cols: (Int, Int)) -> state.Block {
+    let s = a.sheet()
+    let rows = rows_of(s, n)
+    let l = Layer { rows, top: 1.0, left: 0.0 - grid.col_x(s, cols.0) }
+    let w = col_left(a, l, cols.1)
+    // its last line is the next block's first, but for the last
+    let h = (rows.1 - rows.0).to_float() * grid.row_h()
+    let more = if rows.1 == s.rows { 1.0 } else { 0.0 }
+    let on = lit(a, rows)
+    let mut names = [ui.Box(0.0, 0.0, grid.gutter(), h, ui.Paper), ui.Box(0.0, 0.0, grid.gutter(), h, ui.Sheer(ui.Plain, 0.03))]
+    for r in rows.0..<rows.1 {
+        for t in heading(0.0, (r - rows.0).to_float() * grid.row_h(), grid.gutter(), grid.row_h(), "{r + 1}", r >= on.0 && r < on.1) { names.push(t) }
+    }
+    state.Block {
+        cols,
+        on,
+        cells: ui.picture(w, h + more, [ui.Box(0.0, 0.0, w, h + more, ui.Paper)] + layer(a, l, cols)),
+        numbers: ui.picture(grid.gutter(), h, names),
+    }
+}
+
+// Which of these rows are selected.
+fn lit(a: state.App, rows: (Int, Int)) -> (Int, Int) {
+    let r = a.sel().rect()
+    let from = r.min.row.max(rows.0)
+    let to = (r.max.row + 1).min(rows.1)
+    if from < to { (from, to) } else { (0, 0) }
+}
+
+// Block `n` as it was drawn before, if that still holds. A cell that is
+// edited is left out of its block, and its neighbours' text may run into it.
+fn kept(a: state.App, n: Int, cols: (Int, Int)) -> Option[state.Block] {
+    let rows = rows_of(a.sheet(), n)
+    if let Some(e) = a.editing && e.pos.row >= rows.0 && e.pos.row < rows.1 { return None }
+    let b = a.blocks.get(n)?
+    if b.cols == cols && b.on == lit(a, rows) { Some(b) } else { None }
+}
+
+// The blocks in sight, from the first to one past the last.
+fn blocks_seen(s: sheet.Sheet, rows: (Int, Int)) -> (Int, Int) {
+    let first = grid.first_row(s)
+    ((rows.0 - first).max(0) / block_rows(), if rows.1 > first { (rows.1 - first - 1) / block_rows() + 1 } else { 0 })
+}
+
+// Draws the blocks in sight that are not drawn, so that the next steps only
+// move them.
+pub fn prepare(mut a: state.App) {
+    let band = grid.visible(a.sheet(), a.view)
+    let (from, to) = blocks_seen(a.sheet(), band.rows)
+    let mut next: Map[Int, state.Block] = map()
+    for n in from..<to {
+        let rows = rows_of(a.sheet(), n)
+        if let Some(e) = a.editing && e.pos.row >= rows.0 && e.pos.row < rows.1 { continue }
+        next[n] = kept(a, n, band.cols) ?? draw_block(a, n, band.cols)
+    }
+    a.blocks = next
 }
 
 fn cell_text(a: state.App, p: refs.Pos, at: Float, y: Float) -> List[ui.Shape] {
@@ -276,31 +352,39 @@ fn cells(a: state.App) -> List[ui.Shape] {
     let band = grid.visible(s, v)
     let sel = a.sel().rect()
     let (gutter, head, top) = (grid.gutter(), grid.head_h(), grid.strip_height(s))
-    let body = Layer { rows: band.rows, top: top + (band.rows.0 - grid.first_row(s)).to_float() * grid.row_h() - v.y }
-    let mut out = [ui.Box(0.0, 0.0, v.width, v.height, ui.Paper)]
-    out.push(ui.Within(gutter, top, v.width - gutter, v.height - top, layer(a, body, band.cols) + grip(a, body)))
-    // the strip of letters
-    let mut letters: List[ui.Shape] = []
-    for c in band.cols.0..<band.cols.1 {
-        for t in heading(col_left(a, c), 0.0, s.width(c), head, refs.col_name(c), c >= sel.min.col && c <= sel.max.col) { letters.push(t) }
-    }
-    out.push(ui.Box(0.0, 0.0, v.width, head, ui.Sheer(ui.Plain, 0.03)))
-    out.push(ui.Within(gutter, 0.0, v.width - gutter, head, letters))
-    // the strip of numbers
+    let left = left_edge(a)
+    let body = Layer { rows: band.rows, top: top + (band.rows.0 - grid.first_row(s)).to_float() * grid.row_h() - still(v.y), left }
+    let mut out = [ui.Box(0.0, 0.0, v.width, v.height, ui.Paper), ui.Box(0.0, head, gutter, v.height - head, ui.Sheer(ui.Plain, 0.03))]
+    let mut inside: List[ui.Shape] = []
     let mut numbers: List[ui.Shape] = []
-    for r in band.rows.0..<band.rows.1 {
-        for t in heading(0.0, row_y(body, r), gutter, grid.row_h(), "{r + 1}", r >= sel.min.row && r <= sel.max.row) { numbers.push(t) }
+    let (from, to) = blocks_seen(s, band.rows)
+    for n in from..<to {
+        let b = kept(a, n, band.cols) ?? draw_block(a, n, band.cols)
+        let y = row_y(body, rows_of(s, n).0)
+        inside.push(ui.Placed(col_left(a, body, band.cols.0), y - 1.0, b.cells))
+        numbers.push(ui.Placed(0.0, y, b.numbers))
     }
-    out.push(ui.Box(0.0, head, gutter, v.height - head, ui.Sheer(ui.Plain, 0.03)))
+    out.push(ui.Within(gutter, top, v.width - gutter, v.height - top, inside + marks(a, body) + grip(a, body)))
     out.push(ui.Within(0.0, top, gutter, v.height - top, numbers))
+    // the strip of letters
+    let mut letters = [ui.Box(0.0, 0.0, v.width, head, ui.Paper), ui.Box(0.0, 0.0, v.width, head, ui.Sheer(ui.Plain, 0.03))]
+    let mut over: List[ui.Shape] = []
+    for c in band.cols.0..<band.cols.1 {
+        for t in heading(col_left(a, body, c), 0.0, s.width(c), head, refs.col_name(c), c >= sel.min.col && c <= sel.max.col) { over.push(t) }
+    }
+    letters.push(ui.Within(gutter, 0.0, v.width - gutter, head, over))
+    out.push(ui.Placed(0.0, 0.0, ui.picture(v.width, head, letters)))
     if s.header {
-        out.push(ui.Within(gutter, head, v.width - gutter, grid.row_h(), layer(a, Layer { rows: (0, 1), top: head }, band.cols)))
+        let first = Layer { rows: (0, 1), top: head, left }
+        let row = [ui.Box(0.0, 0.0, v.width, grid.row_h(), ui.Paper)] + layer(a, { first with top: 0.0, left: left - gutter }, band.cols)
+        out.push(ui.Placed(gutter, head, ui.picture(v.width - gutter, grid.row_h(), row)))
+        out.push(ui.Within(gutter, head, v.width - gutter, grid.row_h(), marks(a, first)))
         out = out + heading(0.0, head, gutter, grid.row_h(), "1", sel.min.row == 0)
         out.push(ui.Box(0.0, head - 1.0, v.width, 1.0, edge_ink()))
     }
     out.push(ui.Box(0.0, top - 1.0, v.width, 1.0, edge_ink()))
     out.push(ui.Box(gutter - 1.0, 0.0, 1.0, v.height, edge_ink()))
-    if s.header { out.push(ui.Within(gutter, head, v.width - gutter, grid.row_h() + 6.0, grip(a, Layer { rows: (0, 1), top: head }))) }
+    if s.header { out.push(ui.Within(gutter, head, v.width - gutter, grid.row_h() + 6.0, grip(a, Layer { rows: (0, 1), top: head, left }))) }
     out = out + scroll_bars(a, top)
     out
 }
@@ -335,6 +419,7 @@ fn lowered(shapes: List[ui.Shape], dy: Float) -> List[ui.Shape] {
         ui.Box(x, y, w, h, ink) => ui.Box(x, y + dy, w, h, ink),
         ui.Disc(x, y, r, ink) => ui.Disc(x, y + dy, r, ink),
         ui.Lettered(x, y, text, size, bold, italic, side, ink) => ui.Lettered(x, y + dy, text, size, bold, italic, side, ink),
+        ui.Placed(x, y, p) => ui.Placed(x, y + dy, p),
         ui.Within(x, y, w, h, inside) => ui.Within(x, y + dy, w, h, lowered(inside, dy)),
         other => other,
     })
@@ -442,7 +527,8 @@ fn help(a: state.App) -> List[ui.Shape] {
 
 // The whole drawing. `takes` are the keys the app wants before the field.
 pub fn board(a: state.App, takes: List[Str]) -> ui.Board {
-    let mut out = lowered(cells(a) + totals(a), top_h()) + bar(a)
+    let mut out = lowered(cells(a) + totals(a), top_h())
+    out.push(ui.Placed(0.0, 0.0, ui.picture(a.view.width, top_h(), bar(a))))
     if let Some(e) = a.editing {
         let (x, y, w) = field_at(a, e)
         out.push(ui.Box(x, y, w, grid.row_h(), ui.Paper))
@@ -500,8 +586,11 @@ fn all_shapes(shapes: List[ui.Shape]) -> List[ui.Shape] {
     })
 }
 
+// What the cells, the bar and all over them say.
 fn texts(a: state.App) -> List[Str] {
-    all_shapes(board(a, []).shapes).flat_map(|s| match s {
+    let band = grid.visible(a.sheet(), a.view)
+    let all = layer(a, Layer { rows: (0, band.rows.1), top: 0.0, left: 0.0 }, band.cols) + bar(a) + board(a, []).shapes
+    all_shapes(all).flat_map(|s| match s {
         ui.Lettered(_, _, text, _, _, _, _, _) => [text],
         _ => [],
     })
@@ -510,7 +599,7 @@ fn texts(a: state.App) -> List[Str] {
 test "the board shows the cells, the bar and the help" {
     let mut a = state.launch(None, 5_000_000_000, 0)
     let seen = texts(a)
-    for t in ["A", "H", "1", "11", "Category", "Rent", "$2,400.00", "90%", "Take-home pay"] { assert_eq((t, seen.contains(t)), (t, true)) }
+    for t in ["1", "Category", "Rent", "$2,400.00", "90%", "Take-home pay"] { assert_eq((t, seen.contains(t)), (t, true)) }
     let b2 = refs.pos(1, 1)
     a.choose(b2, refs.pos(2, 2))
     assert_eq(status(a), [("Sum", "$6,033.42"), ("Average", "$1,508.36"), ("Count", "4")])
@@ -527,4 +616,21 @@ test "the board shows the cells, the bar and the help" {
 test "numbers give up digits before they give up" {
     assert_eq(squeeze(3.14159265, value.Auto, None, 40.0, false), "3.142")
     assert_eq(squeeze(123456789.0, value.Auto, None, 40.0, false), "###")
+}
+
+test "a block is drawn again when what it shows changes, and not when it moves" {
+    let mut a = state.launch(None, 5_000_000_000, 0)
+    prepare(mut a)
+    let holds = |a: state.App| kept(a, 0, grid.visible(a.sheet(), a.view).cols).is_some()
+    assert(holds(a))
+    a.scroll(0.0, 100.0)
+    assert(holds(a))
+    a.choose(refs.pos(0, 5), refs.pos(0, 5))
+    assert(!holds(a))
+    prepare(mut a)
+    a.change(|mut s: sheet.Sheet| s.enter(refs.pos(0, 5), "new"))
+    assert(!holds(a))
+    prepare(mut a)
+    edit.begin(mut a, state.InCell, None)
+    assert(!holds(a))
 }

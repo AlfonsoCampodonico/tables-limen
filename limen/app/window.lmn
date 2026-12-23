@@ -236,6 +236,7 @@ fn hear(mut a: state.App, what: ui.Input) {
 pub fn step(mut a: state.App, m: Msg) {
     act(mut a, m)
     listing.refresh(mut a)
+    draw.prepare(mut a)
 }
 
 fn act(mut a: state.App, m: Msg) {

@@ -89,6 +89,7 @@ pub fn drag(mut a: state.App, x: Float, y: Float) {
         state.Resizing(col, from, at) => {
             // the width follows the pointer, and becomes one change at the end
             a.docs[a.open].sheet.set_width(col, from + x - at)
+            a.blocks = map()
             return
         },
         state.Nothing => { return },
@@ -111,6 +112,7 @@ pub fn release(mut a: state.App) {
         state.Resizing(col, from, _) => {
             let to = a.sheet().width(col)
             a.docs[a.open].sheet.set_width(col, from)
+            a.blocks = map()
             a.change(|mut s: sheet.Sheet| s.set_width(col, to))
         },
         _ => {},
