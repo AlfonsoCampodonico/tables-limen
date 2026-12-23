@@ -4,6 +4,7 @@ use app/agent
 use app/commands
 use app/draw
 use app/edit
+use app/listing
 use app/pointer
 use app/state
 use app/store
@@ -18,7 +19,6 @@ use ui
 pub enum Msg {
     // a command by its name
     Do(Str),
-    Title(Str),
     Search(Str),
     Hear(ui.Input),
     // what came of the tasks: text to paste, a file's name and text, or what
@@ -178,35 +178,51 @@ pub fn view(a: state.App) -> ui.Node[Msg] {
     for (i, id) in ids.with_index() {
         if id == a.doc().id { at = i }
     }
-    let places = listed.map(|d| ui.Place(ui.Table, name(d)))
-    ui.Menus(menus(a), ui.Toolbar(tools(), ui.Sidebar(places, at, |i| Do("open:{ids.get(i) ?? ""}"), ui.Column([
-        ui.Row([ui.Grow(ui.Field(a.title, "Untitled", |s| Title(s))), ui.Field(a.search, "Search tables", |s| Search(s))]),
-        ui.Grow(ui.Canvas(draw.board(a, commands.claims(a)), "Cells", cell_menu(a), |i| Hear(i))),
-        ui.Label(draw.status(a)),
-    ]))))
+    let places = listed.map(|d| ui.Noted(name(d), "{listing.when(a, d.modified)}   {listing.preview(a, d)}"))
+    let rest = ui.Canvas(draw.board(a, commands.claims(a)), "Cells", cell_menu(a), |i| Hear(i))
+    ui.Menus(menus(a), ui.Toolbar(tools(), ui.Sidebar(places, at, |i| Do("open:{ids.get(i) ?? ""}"), ui.Searched(a.search, "Search", |s| Search(s), rest))))
+}
+
+// What is typed in the title.
+fn name_it(mut a: state.App, what: ui.Input) -> Bool {
+    match what {
+        ui.Edited(text, from, to) => {
+            a.title = text
+            a.naming = Some((from, to))
+            edit.rename(mut a)
+        },
+        ui.Pressed(_, _) => { a.naming = None },
+        _ => { return false },
+    }
+    true
 }
 
 fn hear(mut a: state.App, what: ui.Input) {
-    let bar = draw.bar_h()
+    if a.naming.is_some() && name_it(mut a, what) { return }
+    let top = draw.top_h()
     match what {
         ui.Sized(w, h) => {
             a.view.width = w
-            a.view.height = h - bar
+            a.view.height = h - top
             a.scroll(0.0, 0.0)
         },
         ui.Down(x, y, clicks, held) => {
             a.trouble = ""
+            a.naming = None
             if let Some(i) = draw.option_at(a, x, y) {
                 edit.complete(mut a, edit.completions(a)[i])
-            } else if y < bar {
+            } else if y < draw.title_h() {
+                edit.settle(mut a)
+                a.naming = Some((0, a.title.len()))
+            } else if y < top {
                 if a.editing.is_none() { edit.begin(mut a, state.InBar, None) }
             } else {
-                pointer.press(mut a, x, y - bar, clicks, held.shift)
+                pointer.press(mut a, x, y - top, clicks, held.shift)
             }
         },
-        ui.Moved(x, y) => pointer.drag(mut a, x, y - bar),
+        ui.Moved(x, y) => pointer.drag(mut a, x, y - top),
         ui.Up(_, _) => pointer.release(mut a),
-        ui.Aside(x, y) => if y >= bar { pointer.aside(mut a, x, y - bar) },
+        ui.Aside(x, y) => if y >= top { pointer.aside(mut a, x, y - top) },
         ui.Wheel(dx, dy) => a.scroll(dx, dy),
         ui.Pressed(name, held) => {
             a.trouble = ""
@@ -218,14 +234,15 @@ fn hear(mut a: state.App, what: ui.Input) {
 }
 
 pub fn step(mut a: state.App, m: Msg) {
+    act(mut a, m)
+    listing.refresh(mut a)
+}
+
+fn act(mut a: state.App, m: Msg) {
     match m {
         Do(id) => {
             a.trouble = ""
             let _ = commands.command(mut a, id)
-        },
-        Title(s) => {
-            a.title = s
-            edit.rename(mut a)
         },
         Search(s) => { a.search = s },
         Hear(what) => hear(mut a, what),
@@ -257,22 +274,25 @@ test "type, undo, and open another table" {
     assert_eq(t.state.sheet().input(refs.pos(0, 2)), "Groceries")
     assert(t.choose("Reading List"))
     assert_eq(t.state.doc().id, "books")
-    assert(t.enter("Untitled", "Books"))
+    assert(t.hear("Cells", ui.Down(40.0, 20.0, 1, ui.held(false, false, false))))
+    assert(t.hear("Cells", ui.Edited("Books", 5, 5)))
+    types(mut t, ["Enter"])
+    assert_eq(t.state.naming, None)
     assert_eq(t.state.docs[0].title, "Books")
-    assert(t.enter("Search tables", "lisbon"))
+    assert(t.enter("Search", "lisbon"))
     assert_eq(t.state.listed().len(), 1)
 }
 
 test "press the bar, pick an option, and use the menu of the other button" {
     let mut t = open()
     let none = ui.held(false, false, false)
-    assert(t.hear("Cells", ui.Down(300.0, 10.0, 1, none)))
+    assert(t.hear("Cells", ui.Down(300.0, 50.0, 1, none)))
     assert_eq(t.state.editing?.place, Some(state.InBar))
     assert(t.hear("Cells", ui.Edited("=av", 3, 3)))
-    assert(t.hear("Cells", ui.Down(110.0, 35.0, 1, none)))
+    assert(t.hear("Cells", ui.Down(110.0, 75.0, 1, none)))
     assert_eq(t.state.editing?.text, Some("=AVERAGE("))
     types(mut t, ["Escape"])
-    assert(t.hear("Cells", ui.Aside(60.0, 30.0 + 24.0 + 26.0 * 4.0 + 5.0)))
+    assert(t.hear("Cells", ui.Aside(60.0, 70.0 + 24.0 + 26.0 * 4.0 + 5.0)))
     assert_eq(t.state.sel().active, refs.pos(0, 4))
     assert(t.menu("Delete Row"))
     assert_eq(t.state.sheet().input(refs.pos(0, 4)), "Internet")

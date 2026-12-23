@@ -12,6 +12,7 @@ use engine/words
 // Edits the active cell. `typed` replaces what it holds; None keeps it.
 pub fn begin(mut a: state.App, place: state.Place, typed: Option[Str]) {
     let pos = a.sel().active
+    a.naming = None
     let text = typed ?? a.sheet().input(pos)
     a.choose(pos, pos)
     a.editing = Some(state.Editing { pos, place, fresh: typed.is_some(), text, from: text.len(), to: text.len(), pointed: None, point: (pos, pos), pick: 0 })
@@ -38,6 +39,7 @@ pub fn rename(mut a: state.App) {
 // Leaves whatever is being edited, keeping it.
 pub fn settle(mut a: state.App) {
     commit(mut a)
+    a.naming = None
     rename(mut a)
 }
 

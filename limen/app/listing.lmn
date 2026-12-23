@@ -1,0 +1,68 @@
+// The line under a table's name in the list: when it was last changed, and
+// its first cells.
+use app/state
+use app/store
+use engine/date
+use engine/refs
+use engine/sheet
+use engine/words
+
+fn minute() -> Int { 60_000 }
+
+// The time today, then Yesterday, the weekday, and the date.
+pub fn when(a: state.App, ms: Int) -> Str {
+    let local = |ms: Int| ms + a.ahead
+    let days = |ms: Int| date.floor_div(local(ms), 24 * 60 * minute())
+    let ago = days(a.now) - days(ms)
+    let day = (days(ms) + date.unix_epoch()).to_float()
+    if ago <= 0 {
+        let at = date.floor_mod(local(ms), 24 * 60 * minute()) / minute()
+        let (h, m) = (at / 60, at % 60)
+        return "{(h + 11) % 12 + 1}:" + (if m < 10 { "0" } else { "" }) + "{m} " + if h < 12 { "AM" } else { "PM" }
+    }
+    if ago == 1 { return "Yesterday" }
+    date.pattern(day, if ago < 7 { "dddd" } else { "m/d/yy" }) ?? ""
+}
+
+// What the first cells of column A show.
+fn first_cells(a: state.App, d: store.Doc) -> Str {
+    let s = d.sheet
+    let first = if s.header { 1 } else { 0 }
+    let cells = (first..<s.used().1.min(first + 8)).map(|r| refs.pos(0, r))
+    // only the open table has results; another needs its own only for
+    // formulas
+    let found = if d.id == a.doc().id {
+        cells.map(|p| a.calc.display(s, p))
+    } else if cells.any(|p| s.input(p).starts_with("=")) {
+        let mut calc = sheet.no_calc()
+        calc.run(s, a.serial())
+        cells.map(|p| calc.display(s, p))
+    } else { cells.map(|p| s.input(p)) }
+    let some = found.filter(|t| t.trim() != "").take(3)
+    if some.is_empty() { "Empty table" } else { some.join(", ") }
+}
+
+pub fn preview(a: state.App, d: store.Doc) -> Str {
+    if let Some((at, text)) = a.previews.get(d.id) && at == d.modified { return text }
+    first_cells(a, d)
+}
+
+// Keeps the previews, so that drawing the list computes no table.
+pub fn refresh(mut a: state.App) {
+    for d in a.docs {
+        if d.id != a.doc().id && a.previews.get(d.id).map(|p| p.0) == Some(d.modified) { continue }
+        a.previews[d.id] = (d.modified, first_cells(a, d))
+    }
+}
+
+test "tables are dated and previewed" {
+    let day = 24 * 60 * minute()
+    // Wednesday 2026-12-23, 14:36 three hours behind
+    let mut a = state.launch(None, 1_798_047_360_000, -180 * minute())
+    refresh(mut a)
+    assert_eq(when(a, a.now), "2:36 PM")
+    assert_eq(when(a, a.now - day), "Yesterday")
+    assert_eq(when(a, a.now - 4 * day), "Saturday")
+    assert_eq(when(a, a.now - 13 * day), "12/10/26")
+    assert_eq(preview(a, a.docs[0]), "Rent, Groceries, Dining out")
+}

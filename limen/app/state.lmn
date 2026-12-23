@@ -77,7 +77,11 @@ pub struct App {
     pub editing: Option[Editing],
     // The table's name as it is being typed.
     pub title: Str,
+    // what is selected in the title while it is being written
+    pub naming: Option[(Int, Int)],
     pub search: Str,
+    // the list's previews, each with when its table was changed
+    pub previews: Map[Str, (Int, Str)],
     // Deleted tables, newest first.
     pub deleted: List[store.Deleted],
     // Tables deleted since the last edit, which Undo brings back, last first.
@@ -114,7 +118,9 @@ pub fn launch(saved: Option[store.Loaded], now: Int, ahead: Int) -> App {
         calc: sheet.no_calc(),
         editing: None,
         title: "",
+        naming: None,
         search: "",
+        previews: map(),
         deleted: saved?.deleted ?? [],
         undeletes: [],
         clip: None,
