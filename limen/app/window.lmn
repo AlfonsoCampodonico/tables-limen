@@ -213,6 +213,7 @@ fn hear(mut a: state.App, what: ui.Input) {
             commands.key(mut a, name, commands.Mods { shift: held.shift, alt: held.alt, command: held.command })
         },
         ui.Edited(text, from, to) => edit.typed(mut a, text, from, to),
+        _ => {},
     }
 }
 

@@ -453,10 +453,10 @@ test "the board shows the cells, the bar and the help" {
     a.choose(b2, b2)
     edit.begin(mut a, state.InCell, Some("=su"))
     let (x, y, lines) = options(a) ?? panic("no options")
-    assert_eq(lines[0], "SUM(number, …)")
+    assert_eq(lines[0], "SUM(range, …)")
     assert_eq(option_at(a, x + 5.0, y + 25.0), Some(1))
     edit.complete(mut a, edit.completions(a)[0])
-    assert(texts(a).contains("SUM(number, …)"))
+    assert(texts(a).contains("SUM(range, …)"))
     assert_eq(board(a, ["Tab"]).edit?.takes, Some(["Tab"]))
 }
 
