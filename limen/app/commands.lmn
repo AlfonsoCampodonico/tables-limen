@@ -93,9 +93,7 @@ pub fn key(mut a: state.App, name: Str, mods: Mods) {
         "PageUp" => go(mut a, (0, -page), mods.shift),
         "Home" => go(mut a, (-refs.max_cols(), 0), mods.shift),
         "End" => go(mut a, (refs.max_cols(), 0), mods.shift),
-        "Escape" => {
-            if a.showing_deleted { a.showing_deleted = false } else { a.clip = None }
-        },
+        "Escape" => { a.clip = None },
         _ => {
             // a name is longer than what a key types
             if !mods.command && name.chars().len() == 1 { edit.begin(mut a, state.InCell, Some(name)) }
@@ -180,10 +178,6 @@ fn splice(mut a: state.App, cols: Bool, at: Int, count: Int) {
 pub fn command(mut a: state.App, id: Str) -> Bool {
     // These leave a cell being edited as it is.
     match id {
-        "deleted" => {
-            a.showing_deleted = !a.showing_deleted && !a.deleted.is_empty()
-            return true
-        },
         "sum" | "average" | "count" | "min" | "max" if a.editing.is_none() => {
             total(mut a, id.to_upper())
             return true

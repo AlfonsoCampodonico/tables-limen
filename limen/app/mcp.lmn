@@ -107,7 +107,7 @@ pub struct Door {
 
 fn door_file() -> Str { "agent.json" }
 
-fn answer_ms() -> Int[ms] { 30s }
+pub fn answer_ms() -> Int[ms] { 30s }
 
 fn read_line(c: Conn, clock: Clock, within: Int[ms]) -> Result[Str, IoError] {
     let mut all = ""

@@ -1,0 +1,466 @@
+// The formula bar and the grid as shapes: only what is in sight, and nothing
+// for an empty cell.
+use app/edit
+use app/grid
+use app/pointer
+use app/state
+use app/store
+use engine/parse
+use engine/refs
+use engine/run
+use engine/sheet
+use engine/tint
+use engine/value
+use engine/words
+use ui
+
+// The strip over the grid that shows what the active cell holds.
+pub fn bar_h() -> Float { 30.0 }
+
+// Where its text starts.
+fn bar_x() -> Float { 96.0 }
+
+fn pad() -> Float { 7.0 }
+
+// ---------- colours ----------
+
+fn hue(t: tint.Tint) -> ui.Ink {
+    match t {
+        tint.Gray => ui.Grey,
+        tint.Red => ui.Red,
+        tint.Orange => ui.Orange,
+        tint.Yellow => ui.Yellow,
+        tint.Green => ui.Green,
+        tint.Teal => ui.Teal,
+        tint.Blue => ui.Blue,
+        tint.Purple => ui.Purple,
+        tint.Pink => ui.Pink,
+        _ => {
+            let rgb = t.fixed() ?? 0
+            ui.Rgb(rgb / 65536, rgb / 256 % 256, rgb % 256)
+        },
+    }
+}
+
+fn fill(t: tint.Tint) -> ui.Ink {
+    if t.fixed().is_some() { hue(t) } else { ui.Sheer(hue(t), 0.2) }
+}
+
+// Text of no chosen colour on a cell's fill. A fixed fill can be dark in a
+// light window or the reverse, so its text is whichever of black and white
+// stands out more.
+fn text_on(t: Option[tint.Tint]) -> ui.Ink {
+    let Some(rgb) = t.flat_map(|t| t.fixed()) else { return ui.Plain }
+    let part = |c: Int| {
+        let c = c.to_float() / 255.0
+        // close to the sRGB curve, and exact at its ends
+        c * c * (0.7 * c + 0.3)
+    }
+    let light = 0.2126 * part(rgb / 65536) + 0.7152 * part(rgb / 256 % 256) + 0.0722 * part(rgb % 256)
+    if light > 0.205 { ui.Rgb(29, 29, 31) } else { ui.Rgb(255, 255, 255) }
+}
+
+fn reference_ink(i: Int) -> ui.Ink { [ui.Blue, ui.Orange, ui.Purple, ui.Pink, ui.Teal, ui.Red][i % 6] }
+
+fn line_ink() -> ui.Ink { ui.Sheer(ui.Plain, 0.09) }
+
+fn edge_ink() -> ui.Ink { ui.Sheer(ui.Plain, 0.16) }
+
+fn frame(x: Float, y: Float, w: Float, h: Float, line: Float, ink: ui.Ink) -> ui.Shape { ui.Stroke([(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y), (x + w, y)], line, ink) }
+
+// ---------- one layer of cells ----------
+
+// The rows drawn together, and where the first of them is. The header row and
+// the ones that scroll are each a layer.
+struct Layer {
+    rows: (Int, Int),
+    top: Float,
+}
+
+fn row_y(l: Layer, row: Int) -> Float { l.top + (row - l.rows.0).to_float() * grid.row_h() }
+
+fn col_left(a: state.App, col: Int) -> Float { grid.gutter() + grid.col_x(a.sheet(), col) - a.view.x }
+
+// A block's left, top, width and height in a layer, and whether any of it is
+// there.
+fn block(a: state.App, l: Layer, r: refs.Rect) -> Option[(Float, Float, Float, Float)] {
+    if r.min.row >= l.rows.1 || r.max.row < l.rows.0 { return None }
+    // one that goes on past the layer has its edges out of sight
+    let top = row_y(l, r.min.row.max(l.rows.0 - 1))
+    let bottom = row_y(l, (r.max.row + 1).min(l.rows.1 + 1))
+    let left = col_left(a, r.min.col)
+    Some((left, top, col_left(a, r.max.col + 1) - left, bottom - top))
+}
+
+fn layer(a: state.App, l: Layer, cols: (Int, Int)) -> List[ui.Shape] {
+    let s = a.sheet()
+    let (x0, x1) = (col_left(a, cols.0), col_left(a, cols.1))
+    let (y0, y1) = (row_y(l, l.rows.0), row_y(l, l.rows.1))
+    let mut out: List[ui.Shape] = []
+    for row in l.rows.0..<l.rows.1 { out.push(ui.Box(x0, row_y(l, row + 1) - 1.0, x1 - x0, 1.0, line_ink())) }
+    let mut texts: List[ui.Shape] = []
+    let mut x = x0
+    for c in cols.0..<cols.1 {
+        let w = s.width(c)
+        out.push(ui.Box(x + w - 1.0, y0, 1.0, y1 - y0, line_ink()))
+        let column = s.cells.column(c)
+        let mut i = column.from_row(l.rows.0)
+        while i < column.rows.len() && column.rows[i] < l.rows.1 {
+            let p = refs.pos(c, column.rows[i])
+            let y = row_y(l, p.row)
+            let cell = column.vals[i]
+            if let Some(t) = cell.style.fill { out.push(ui.Box(x - 1.0, y - 1.0, w, grid.row_h(), fill(t))) }
+            if cell.input != "" && a.editing?.pos != Some(p) { texts = texts + cell_text(a, p, x, y) }
+            i = i + 1
+        }
+        x = x + w
+    }
+    // Long text that starts left of the view still runs into it.
+    for row in l.rows.0..<l.rows.1 {
+        if cols.0 == 0 || s.input(refs.pos(cols.0, row)) != "" { continue }
+        let mut c = cols.0 - 1
+        while c >= 0 && s.input(refs.pos(c, row)) == "" { c = c - 1 }
+        if c >= 0 { texts = texts + cell_text(a, refs.pos(c, row), col_left(a, c), row_y(l, row)) }
+    }
+    out + texts + marks(a, l)
+}
+
+fn cell_text(a: state.App, p: refs.Pos, at: Float, y: Float) -> List[ui.Shape] {
+    let s = a.sheet()
+    let style = s.style(p)
+    let computed = a.calc.values.get(p)
+    let v = computed?.value ?? value.Empty
+    let mut x = at
+    let mut w = s.width(p.col)
+    if let value.Spark(ns) = v {
+        let ink = match style.color {
+            Some(t) => hue(t),
+            None => if style.fill.is_some() { text_on(style.fill) } else { ui.Accent },
+        }
+        return [spark(ns, x, y, w, ink)]
+    }
+    let mut shown = a.calc.display(s, p)
+    let align = style.align ?? match v {
+        value.Num(_) => sheet.Right,
+        value.Truth(_) | value.Fault(_) => sheet.Center,
+        _ => sheet.Left,
+    }
+    let need = grid.text_width(shown, style.bold)
+    let room = w - 2.0 * pad()
+    if let value.Num(n) = v {
+        if need > room { shown = squeeze(n, computed?.format ?? value.Auto, style.decimals, room, style.bold) }
+    } else if need > room && align != sheet.Center {
+        // Text runs on over empty neighbours.
+        let editing = a.editing?.pos
+        let free = |c: Int| c >= 0 && c < s.cols && s.input(refs.pos(c, p.row)) == "" && editing != Some(refs.pos(c, p.row))
+        let mut c = p.col
+        while need > w - 2.0 * pad() {
+            c = if align == sheet.Right { c - 1 } else { c + 1 }
+            if !free(c) { break }
+            w = w + s.width(c)
+            if align == sheet.Right { x = x - s.width(c) }
+        }
+    }
+    let ink = match (v, style.color) {
+        (value.Fault(_), _) => ui.Red,
+        (_, Some(t)) => hue(t),
+        _ => text_on(style.fill),
+    }
+    let middle = y + grid.row_h() / 2.0
+    // one line, whatever was pasted
+    let line = words.split_once(shown, "\n")?.0 ?? shown
+    let text = match align {
+        sheet.Left => ui.Lettered(x + pad(), middle, line, 13.0, style.bold, style.italic, ui.Beside, ink),
+        sheet.Center => ui.Lettered(x + w / 2.0, middle, line, 13.0, style.bold, style.italic, ui.Around, ink),
+        sheet.Right => ui.Lettered(x + w - pad(), middle, line, 13.0, style.bold, style.italic, ui.Before, ink),
+    }
+    // the width is a guess, so what nearly fills the cell is cut at it too
+    if need > w - 3.0 * pad() { [ui.Within(x + 1.0, y, w - 3.0, grid.row_h(), [text])] } else { [text] }
+}
+
+// A line through `ns` across a cell `w` wide, flat when there is only one.
+fn spark(ns: List[Float], x: Float, y: Float, w: Float, ink: ui.Ink) -> ui.Shape {
+    let margin = 6.0
+    let (left, right) = (x + pad(), x + grid.most(w - pad(), pad()))
+    let step = (right - left) / (ns.len().max(2) - 1).to_float()
+    let mut points = value.heights(ns).with_index().map(|h| (left + step * h.0.to_float(), y + margin + (grid.row_h() - 2.0 * margin) * (1.0 - h.1)))
+    if points.len() == 1 { points.push((right, points[0].1)) }
+    ui.Stroke(points, 1.5, ink)
+}
+
+// A number too wide for its column, with fewer digits until it fits, or `###`.
+fn squeeze(n: Float, format: value.Format, decimals: Option[Int], room: Float, bold: Bool) -> Str {
+    if format == value.Auto && decimals.is_none() {
+        for digits in (1..<10).reverse() {
+            let s = value.general(n, digits)
+            let whole = s.replace("-", "").split(".")[0].len()
+            if whole > digits { break }
+            if grid.text_width(s, bold) <= room { return s }
+        }
+    }
+    let shown = value.display(value.Num(n), format, decimals)
+    // The width is a guess, so allow a little over before giving up.
+    if grid.text_width(shown, bold) <= room + 5.0 { shown } else { "###" }
+}
+
+// The selection, the fill's preview, the copied block, and the references in
+// the formula being edited.
+fn marks(a: state.App, l: Layer) -> List[ui.Shape] {
+    let mut out: List[ui.Shape] = []
+    let sel = a.sel()
+    let r = sel.rect()
+    if let Some(c) = a.clip && c.doc == a.doc().id && let Some((x, y, w, h)) = block(a, l, c.rect) { out.push(frame(x, y, w, h, 1.0, ui.Sheer(ui.Accent, 0.55))) }
+    if let Some(e) = a.editing {
+        if e.text.starts_with("=") {
+            let s = a.sheet()
+            let last = refs.pos(s.cols - 1, s.rows - 1)
+            for (i, found) in parse.references(e.text).with_index() {
+                let r = found.0.rect()
+                if r.min.col > last.col || r.min.row > last.row { continue }
+                let r = s.trim(refs.rect(r.min, refs.pos(r.max.col.min(last.col), r.max.row.min(last.row))))
+                let Some((x, y, w, h)) = block(a, l, r) else { continue }
+                out.push(ui.Box(x, y, w, h, ui.Sheer(reference_ink(i), 0.08)))
+                out.push(frame(x, y, w, h, 1.5, reference_ink(i)))
+            }
+        }
+        if e.place == state.InBar && let Some((x, y, w, h)) = block(a, l, refs.cell(e.pos)) {
+            out.push(ui.Within(x, y, w, h, [ui.Lettered(x + pad(), y + h / 2.0, e.text, 13.0, false, false, ui.Beside, ui.Plain)]))
+            out.push(frame(x, y, w, h, 2.0, ui.Accent))
+        }
+        return out
+    }
+    if let Some((x, y, w, h)) = block(a, l, r) {
+        if !r.is_single() {
+            out.push(ui.Box(x, y, w, h, ui.Sheer(ui.Accent, 0.12)))
+            if let Some((x, y, w, h)) = block(a, l, refs.cell(sel.active)) { out.push(frame(x, y, w, h, 1.0, ui.Sheer(ui.Accent, 0.6))) }
+        }
+        out.push(frame(x, y, w, h, 2.0, ui.Accent))
+    }
+    if let state.Filling(dst) = a.hold && let Some((x, y, w, h)) = block(a, l, dst) {
+        out.push(ui.Box(x, y, w, h, ui.Sheer(ui.Accent, 0.06)))
+        out.push(frame(x, y, w, h, 1.0, ui.Accent))
+    }
+    if let Some(p) = pointer.handle(a) && let Some((x, y, w, h)) = block(a, l, refs.cell(p)) {
+        out.push(ui.Disc(x + w, y + h, 5.0, ui.Paper))
+        out.push(ui.Disc(x + w, y + h, 3.5, ui.Accent))
+    }
+    out
+}
+
+// ---------- all of it ----------
+
+fn heading(x: Float, y: Float, w: Float, h: Float, text: Str, on: Bool) -> List[ui.Shape] {
+    let words = ui.Lettered(x + w / 2.0, y + h / 2.0, text, 11.0, on, false, ui.Around, if on { ui.Accent } else { ui.Faint })
+    if on { [ui.Box(x, y, w, h, ui.Sheer(ui.Accent, 0.12)), words] } else { [words] }
+}
+
+// The grid, from its own corner.
+fn cells(a: state.App) -> List[ui.Shape] {
+    let s = a.sheet()
+    let v = a.view
+    let band = grid.visible(s, v)
+    let sel = a.sel().rect()
+    let (gutter, head, top) = (grid.gutter(), grid.head_h(), grid.strip_height(s))
+    let body = Layer { rows: band.rows, top: top + (band.rows.0 - grid.first_row(s)).to_float() * grid.row_h() - v.y }
+    let mut out = [ui.Box(0.0, 0.0, v.width, v.height, ui.Paper)]
+    out.push(ui.Within(gutter, top, v.width - gutter, v.height - top, layer(a, body, band.cols)))
+    // the strip of letters
+    let mut letters: List[ui.Shape] = []
+    for c in band.cols.0..<band.cols.1 { letters = letters + heading(col_left(a, c), 0.0, s.width(c), head, refs.col_name(c), c >= sel.min.col && c <= sel.max.col) }
+    out.push(ui.Box(0.0, 0.0, v.width, head, ui.Sheer(ui.Plain, 0.03)))
+    out.push(ui.Within(gutter, 0.0, v.width - gutter, head, letters))
+    // the strip of numbers
+    let mut numbers: List[ui.Shape] = []
+    for r in band.rows.0..<band.rows.1 { numbers = numbers + heading(0.0, row_y(body, r), gutter, grid.row_h(), "{r + 1}", r >= sel.min.row && r <= sel.max.row) }
+    out.push(ui.Box(0.0, head, gutter, v.height - head, ui.Sheer(ui.Plain, 0.03)))
+    out.push(ui.Within(0.0, top, gutter, v.height - top, numbers))
+    if s.header {
+        // room under it for the fill handle that hangs from it
+        out.push(ui.Within(gutter, head, v.width - gutter, grid.row_h() + 6.0, layer(a, Layer { rows: (0, 1), top: head }, band.cols)))
+        out = out + heading(0.0, head, gutter, grid.row_h(), "1", sel.min.row == 0)
+        out.push(ui.Box(0.0, head - 1.0, v.width, 1.0, edge_ink()))
+    }
+    out.push(ui.Box(0.0, top - 1.0, v.width, 1.0, edge_ink()))
+    out.push(ui.Box(gutter - 1.0, 0.0, 1.0, v.height, edge_ink()))
+    out = out + scroll_bars(a, top)
+    out
+}
+
+fn scroll_bars(a: state.App, top: Float) -> List[ui.Shape] {
+    let s = a.sheet()
+    let v = a.view
+    let bar = |at: Float, room: Float, all: Float| {
+        let long = grid.most(room * room / all, 24.0)
+        (at / (all - room) * (room - long), long)
+    }
+    let mut out: List[ui.Shape] = []
+    let (wide, tall) = (grid.col_x(s, s.cols), (s.rows - grid.first_row(s)).to_float() * grid.row_h())
+    let (across, down) = (v.width - grid.gutter(), v.height - top)
+    let ink = ui.Sheer(ui.Plain, 0.25)
+    if wide > across {
+        let (at, long) = bar(v.x, across, wide)
+        out.push(ui.Box(grid.gutter() + at, v.height - 7.0, long, 5.0, ink))
+    }
+    if tall > down {
+        let (at, long) = bar(v.y, down, tall)
+        out.push(ui.Box(v.width - 7.0, top + at, 5.0, long, ink))
+    }
+    out
+}
+
+// The shapes moved down by `dy`.
+fn lowered(shapes: List[ui.Shape], dy: Float) -> List[ui.Shape] {
+    shapes.map(|s| match s {
+        ui.Stroke(at, w, ink) => ui.Stroke(at.map(|p| (p.0, p.1 + dy)), w, ink),
+        ui.Box(x, y, w, h, ink) => ui.Box(x, y + dy, w, h, ink),
+        ui.Disc(x, y, r, ink) => ui.Disc(x, y + dy, r, ink),
+        ui.Lettered(x, y, text, size, bold, italic, side, ink) => ui.Lettered(x, y + dy, text, size, bold, italic, side, ink),
+        ui.Within(x, y, w, h, inside) => ui.Within(x, y + dy, w, h, lowered(inside, dy)),
+        other => other,
+    })
+}
+
+fn bar(a: state.App) -> List[ui.Shape] {
+    let sel = a.sel()
+    let middle = bar_h() / 2.0
+    let mut out = [
+        ui.Box(0.0, 0.0, a.view.width, bar_h(), ui.Paper),
+        ui.Box(0.0, bar_h() - 1.0, a.view.width, 1.0, edge_ink()),
+        ui.Lettered(12.0, middle, a.sheet().trim(sel.rect()).name(), 12.0, true, false, ui.Beside, ui.Faint),
+        ui.Box(bar_x() - 10.0, 7.0, 1.0, bar_h() - 14.0, edge_ink()),
+    ]
+    if a.editing?.place != Some(state.InBar) {
+        let text = a.editing?.text ?? a.sheet().input(sel.active)
+        let line = words.split_once(text, "\n")?.0 ?? text
+        out.push(ui.Within(bar_x(), 0.0, a.view.width - bar_x(), bar_h(), [ui.Lettered(bar_x(), middle, line, 13.0, false, false, ui.Beside, ui.Plain)]))
+    }
+    out
+}
+
+// Where the field over the drawing is: its left, top and width.
+fn field_at(a: state.App, e: state.Editing) -> (Float, Float, Float) {
+    if e.place == state.InBar { return (bar_x() - 2.0, 3.0, a.view.width - bar_x() - 6.0) }
+    let (x, y) = grid.corner(a.sheet(), a.view, e.pos)
+    // grows with its text, to the edge of the view
+    let want = grid.text_width(e.text, a.sheet().style(e.pos).bold) + 2.0 * pad() + 16.0
+    let w = grid.most(grid.least(want, a.view.width - 8.0 - x), a.sheet().width(e.pos.col))
+    (x, y + bar_h(), w)
+}
+
+fn editor(a: state.App, takes: List[Str]) -> Option[ui.Edit] {
+    let e = a.editing?
+    let (x, y, w) = field_at(a, e)
+    let style = a.sheet().style(e.pos)
+    let in_cell = e.place == state.InCell
+    let field = ui.edit(x + 4.0, y + 3.0, w - 8.0, 20.0, e.text, e.from, e.to)
+    Some({ field with bold: in_cell && style.bold, italic: in_cell && style.italic, takes: takes })
+}
+
+// The names that would complete the word at the caret: where their list is,
+// and a line for each.
+pub fn options(a: state.App) -> Option[(Float, Float, List[Str])] {
+    let e = a.editing?
+    let found = edit.completions(a)
+    if found.is_empty() { return None }
+    let (x, y, _) = field_at(a, e)
+    Some((x, y + 30.0, found.map(|f| "{f.name}({f.args})")))
+}
+
+fn option_h() -> Float { 22.0 }
+
+// The option under a point.
+pub fn option_at(a: state.App, x: Float, y: Float) -> Option[Int] {
+    let (left, top, lines) = options(a)?
+    let i = ((y - top) / option_h()).to_int()
+    if x >= left && x < left + panel_width(lines) && y >= top && i < lines.len() { Some(i) } else { None }
+}
+
+fn panel_width(lines: List[Str]) -> Float { lines.map(|l| grid.text_width(l, false)).fold(120.0, grid.most) + 24.0 }
+
+fn panel(x: Float, y: Float, w: Float, h: Float) -> List[ui.Shape] { [ui.Box(x, y, w, h, ui.Paper), frame(x, y, w, h, 1.0, edge_ink())] }
+
+// The options, or what the function around the caret takes.
+fn help(a: state.App) -> List[ui.Shape] {
+    let Some(e) = a.editing else { return [] }
+    if let Some((x, y, lines)) = options(a) {
+        let w = panel_width(lines)
+        let mut out = panel(x, y, w, lines.len().to_float() * option_h())
+        for (i, line) in lines.with_index() {
+            let top = y + i.to_float() * option_h()
+            if i == e.pick.min(lines.len() - 1) { out.push(ui.Box(x, top, w, option_h(), ui.Sheer(ui.Accent, 0.18))) }
+            out.push(ui.Lettered(x + 10.0, top + option_h() / 2.0, line, 13.0, false, false, ui.Beside, ui.Plain))
+        }
+        return out
+    }
+    let Some(f) = edit.signature(a) else { return [] }
+    let (x, y, _) = field_at(a, e)
+    let line = "{f.name}({f.args})"
+    let w = grid.most(grid.text_width(line, true), grid.text_width(f.help, false)) + 24.0
+    panel(x, y + 30.0, w, 42.0) + [
+        ui.Lettered(x + 10.0, y + 43.0, line, 12.0, true, false, ui.Beside, ui.Plain),
+        ui.Lettered(x + 10.0, y + 60.0, f.help, 12.0, false, false, ui.Beside, ui.Faint),
+    ]
+}
+
+// The whole drawing. `takes` are the keys the app wants before the field.
+pub fn board(a: state.App, takes: List[Str]) -> ui.Board {
+    let mut out = lowered(cells(a), bar_h()) + bar(a)
+    if let Some(e) = a.editing {
+        let (x, y, w) = field_at(a, e)
+        out.push(ui.Box(x, y, w, grid.row_h(), ui.Paper))
+        out.push(frame(x, y, w, grid.row_h(), 2.0, ui.Accent))
+    }
+    { ui.board(out + help(a)) with edit: editor(a, takes) }
+}
+
+// What the line under the grid says of the selection.
+pub fn status(a: state.App) -> Str {
+    if a.trouble != "" { return a.trouble }
+    let r = a.sheet().trim(a.sel().rect())
+    if r.is_single() {
+        if let value.Fault(e) = a.calc.value(r.min) { return "{e.text()}  {e.explain()}" }
+        return " "
+    }
+    let t = a.calc.summary(r)
+    if t.numbers < 2 {
+        return if t.filled > 1 { "Count {t.filled}" } else { " " }
+    }
+    let n = |x: Float| value.display(value.num(x), t.format, None)
+    "Sum {n(t.sum)}    Average {n(t.sum / t.numbers.to_float())}    Count {t.filled}"
+}
+
+fn all_shapes(shapes: List[ui.Shape]) -> List[ui.Shape] {
+    shapes.flat_map(|s| match s {
+        ui.Within(_, _, _, _, inside) => all_shapes(inside),
+        _ => [s],
+    })
+}
+
+fn texts(a: state.App) -> List[Str] {
+    all_shapes(board(a, []).shapes).flat_map(|s| match s {
+        ui.Lettered(_, _, text, _, _, _, _, _) => [text],
+        _ => [],
+    })
+}
+
+test "the board shows the cells, the bar and the help" {
+    let mut a = state.launch(None, 5_000_000_000, 0)
+    let seen = texts(a)
+    for t in ["A", "H", "1", "11", "Category", "Rent", "$2,400.00", "90%", "Take-home pay"] { assert_eq((t, seen.contains(t)), (t, true)) }
+    let b2 = refs.pos(1, 1)
+    a.choose(b2, refs.pos(2, 2))
+    assert_eq(status(a), "Sum $6,033.42    Average $1,508.36    Count 4")
+    a.choose(b2, b2)
+    edit.begin(mut a, state.InCell, Some("=su"))
+    let (x, y, lines) = options(a) ?? panic("no options")
+    assert_eq(lines[0], "SUM(number, …)")
+    assert_eq(option_at(a, x + 5.0, y + 25.0), Some(1))
+    edit.complete(mut a, edit.completions(a)[0])
+    assert(texts(a).contains("SUM(number, …)"))
+    assert_eq(board(a, ["Tab"]).edit?.takes, Some(["Tab"]))
+}
+
+test "numbers give up digits before they give up" {
+    assert_eq(squeeze(3.14159265, value.Auto, None, 40.0, false), "3.142")
+    assert_eq(squeeze(123456789.0, value.Auto, None, 40.0, false), "###")
+}

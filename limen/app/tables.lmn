@@ -14,7 +14,6 @@ pub fn open(mut a: state.App, id: Str) {
 pub fn make(mut a: state.App, title: Str, s: sheet.Sheet) {
     edit.settle(mut a)
     a.search = ""
-    a.showing_deleted = false
     a.add_doc(title, s)
     a.undeletes = []
     a.show(0)
@@ -52,7 +51,6 @@ fn drop_deleted(mut a: state.App, id: Str) {
     a.deleted = a.deleted.filter(|d| d.doc.id != id)
     a.undeletes = a.undeletes.filter(|u| u != id)
     a.deleted_changed = true
-    if a.deleted.is_empty() { a.showing_deleted = false }
 }
 
 // Puts a deleted table back in the list where its date places it, and opens it.
@@ -76,7 +74,6 @@ pub fn purge(mut a: state.App, id: Str) {
 
 pub fn undo(mut a: state.App) {
     if let Some(id) = a.undeletes.last() {
-        a.showing_deleted = false
         restore(mut a, id)
         return
     }

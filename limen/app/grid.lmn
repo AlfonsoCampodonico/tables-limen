@@ -149,26 +149,28 @@ pub fn edge_at(s: sheet.Sheet, v: View, x: Float) -> Option[Int] {
     None
 }
 
-// How wide a line of text is, about: the system font's widths, at 13 points.
+// Roughly how wide a line of text is at 13 points in the system's font:
+// enough to tell whether it fits its cell.
 pub fn text_width(s: Str, bold: Bool) -> Float {
-    let mut w = 0.0
+    let mut em = 0.0
     for c in s.chars() {
-        w = w + match c {
-            "i" | "j" | "l" | "I" | "." | "," | ":" | ";" | "'" | "|" | "!" => 3.6,
-            "f" | "t" | "r" | "(" | ")" | "[" | "]" | "/" | " " | "-" => 4.9,
-            "m" | "w" | "M" | "W" | "@" | "%" => 11.2,
-            _ => if c.len() > 2 {
-                13.0
+        em = em + match c {
+            "i" | "j" | "l" | "." | "," | ":" | ";" | "'" | "|" | "!" => 0.29,
+            " " | "f" | "t" | "r" | "I" | "(" | ")" | "-" | "/" => 0.38,
+            "m" | "w" | "M" | "W" | "%" => 0.92,
+            "$" | "#" | "+" | "=" => 0.64,
+            _ => if c >= "0" && c <= "9" {
+                0.64
             } else if c >= "A" && c <= "Z" {
-                9.0
-            } else if c >= "0" && c <= "9" {
-                8.1
+                0.70
+            } else if c.len() == 1 {
+                0.59
             } else {
-                7.4
+                1.0
             },
         }
     }
-    if bold { w * 1.06 } else { w }
+    em * 13.0 * if bold { 1.04 } else { 1.0 }
 }
 
 test "a view shows and finds the cells it says" {

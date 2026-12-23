@@ -80,8 +80,6 @@ pub struct App {
     pub search: Str,
     // Deleted tables, newest first.
     pub deleted: List[store.Deleted],
-    // The list shows the deleted tables instead.
-    pub showing_deleted: Bool,
     // Tables deleted since the last edit, which Undo brings back, last first.
     pub undeletes: List[Str],
     pub clip: Option[Clip],
@@ -118,7 +116,6 @@ pub fn launch(saved: Option[store.Loaded], now: Int, ahead: Int) -> App {
         title: "",
         search: "",
         deleted: saved?.deleted ?? [],
-        showing_deleted: false,
         undeletes: [],
         clip: None,
         hold: Nothing,
@@ -165,6 +162,8 @@ pub fn recalc(mut self: App) {
 pub fn choose(mut self: App, active: refs.Pos, far: refs.Pos) { self.docs[self.open].pick(store.Selection { active, far }) }
 
 pub fn reveal(mut self: App, p: refs.Pos) { self.view = grid.reveal(self.sheet(), self.view, p) }
+
+pub fn scroll(mut self: App, dx: Float, dy: Float) { self.view = grid.scrolled(self.sheet(), self.view, dx, dy) }
 
 // Runs one undoable change to the open table.
 pub fn change(mut self: App, f: fn(mut sheet.Sheet)) { self.change_at(self.open, f) }
@@ -229,8 +228,7 @@ pub fn shown_format(self: App) -> value.Format { self.calc.values.get(self.sel()
 // The tables that match the search, in list order.
 pub fn listed(self: App) -> List[store.Doc] {
     let q = self.search.trim().to_lower()
-    let docs = if self.showing_deleted { self.deleted.map(|d| d.doc) } else { self.docs }
-    docs.filter(|d| q == "" || d.title.to_lower().contains(q) || d.sheet.cells.entries().any(|e| e.1.input.to_lower().contains(q)))
+    self.docs.filter(|d| q == "" || d.title.to_lower().contains(q) || d.sheet.cells.entries().any(|e| e.1.input.to_lower().contains(q)))
 }
 
 test "a change can be undone, heads the list and is written" {
