@@ -1,0 +1,107 @@
+// Something for each of a sheet's filled cells: a list per column, sorted by
+// row. A column range is one run of a list, and a change copies one column at
+// most, so undo can keep whole sheets.
+use list
+use refs
+
+pub struct Column[T] {
+    pub rows: List[Int],
+    pub vals: List[T],
+}
+
+pub struct CellMap[T] {
+    pub cols: List[Column[T]],
+}
+
+pub fn empty[T]() -> CellMap[T] { CellMap { cols: [] } }
+
+// The index of the first row at or past `row`.
+pub fn from_row[T](self: Column[T], row: Int) -> Int {
+    let n = self.rows.len()
+    if n == 0 || self.rows[n - 1] < row { return n }
+    // rows filled from the top without a gap are where they say
+    if row >= 0 && row < n && self.rows[row] == row { return row }
+    let mut lo = 0
+    let mut hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if self.rows[mid] < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// The cells of column `col`, none when nothing is in it.
+pub fn column[T](self: CellMap[T], col: Int) -> Column[T] {
+    self.cols.get(col) ?? Column { rows: [], vals: [] }
+}
+
+pub fn get[T](self: CellMap[T], p: refs.Pos) -> Option[T] {
+    if p.col < 0 || p.col >= self.cols.len() { return None }
+    let i = self.cols[p.col].from_row(p.row)
+    if i < self.cols[p.col].rows.len() && self.cols[p.col].rows[i] == p.row { Some(self.cols[p.col].vals[i]) } else { None }
+}
+
+pub fn put[T](mut self: CellMap[T], p: refs.Pos, v: T) {
+    while self.cols.len() <= p.col {
+        self.cols.push(Column { rows: [], vals: [] })
+    }
+    let i = self.cols[p.col].from_row(p.row)
+    let n = self.cols[p.col].rows.len()
+    if i == n {
+        self.cols[p.col].rows.push(p.row)
+        self.cols[p.col].vals.push(v)
+    } else if self.cols[p.col].rows[i] == p.row {
+        self.cols[p.col].vals[i] = v
+    } else {
+        self.cols[p.col].rows = list.insert_at(self.cols[p.col].rows, i, p.row)
+        self.cols[p.col].vals = list.insert_at(self.cols[p.col].vals, i, v)
+    }
+}
+
+pub fn remove[T](mut self: CellMap[T], p: refs.Pos) {
+    if p.col >= self.cols.len() { return }
+    let i = self.cols[p.col].from_row(p.row)
+    if i < self.cols[p.col].rows.len() && self.cols[p.col].rows[i] == p.row {
+        self.cols[p.col].rows = list.remove_at(self.cols[p.col].rows, i)
+        self.cols[p.col].vals = list.remove_at(self.cols[p.col].vals, i)
+    }
+}
+
+// One past the last column and row that hold anything.
+pub fn used[T](self: CellMap[T]) -> (Int, Int) {
+    let mut cols = 0
+    let mut rows = 0
+    for (c, column) in self.cols.with_index() {
+        if let Some(r) = column.rows.last() {
+            cols = c + 1
+            rows = rows.max(r + 1)
+        }
+    }
+    (cols, rows)
+}
+
+// Positions in a rect that hold a cell, column by column.
+pub fn filled[T](self: CellMap[T], r: refs.Rect) -> List[refs.Pos] {
+    let mut out: List[refs.Pos] = []
+    for c in r.min.col..<(r.max.col + 1).min(self.cols.len()) {
+        let column = self.cols[c]
+        let mut i = column.from_row(r.min.row)
+        while i < column.rows.len() && column.rows[i] <= r.max.row {
+            out.push(refs.pos(c, column.rows[i]))
+            i = i + 1
+        }
+    }
+    out
+}
+
+pub fn entries[T](self: CellMap[T]) -> List[(refs.Pos, T)] {
+    let mut out: List[(refs.Pos, T)] = []
+    for (c, column) in self.cols.with_index() {
+        for i in 0..<column.rows.len() {
+            out.push((refs.pos(c, column.rows[i]), column.vals[i]))
+        }
+    }
+    out
+}
+
+pub fn len[T](self: CellMap[T]) -> Int { self.cols.sum_by(|c| c.rows.len()) }

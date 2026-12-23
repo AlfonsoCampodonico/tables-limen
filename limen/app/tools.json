@@ -1,0 +1,352 @@
+[
+  {
+    "name": "list_tables",
+    "description": "List every table's id and name, most recently edited first, and which one is on screen.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "read_table",
+    "description": "Read a table's cells. `rows` holds what each cell shows. `inputs` holds what was entered, such as the formula, for cells where that differs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "description": "The table's id, from list_tables or create_table."
+        },
+        "range": {
+          "type": "string",
+          "description": "Such as A1:D20. Default: every cell in use."
+        },
+        "styles": {
+          "type": "boolean",
+          "description": "Also return formatting. Default: false."
+        }
+      },
+      "required": [
+        "table"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "create_table",
+    "description": "Make a new table, optionally with cells from A1.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": [
+                "string",
+                "number",
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "description": "Rows of cells, entered as if typed. \"=SUM(B2:B9)\" is a formula; \"$1,200\", \"12%\" and \"2026-03-01\" also set the cell's format. Start text with ' to keep it as text. null leaves a cell as it is and \"\" empties it."
+        },
+        "header": {
+          "type": "boolean",
+          "description": "Keep the first row in view and out of sorting. Default: false."
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "write_cells",
+    "description": "Write a block of cells. Returns the results of the formulas written and any errors now in the table.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "description": "The table's id, from list_tables or create_table."
+        },
+        "start": {
+          "type": "string",
+          "description": "The block's top left cell, such as B2."
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": [
+                "string",
+                "number",
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "description": "Rows of cells, entered as if typed. \"=SUM(B2:B9)\" is a formula; \"$1,200\", \"12%\" and \"2026-03-01\" also set the cell's format. Start text with ' to keep it as text. null leaves a cell as it is and \"\" empties it."
+        }
+      },
+      "required": [
+        "table",
+        "start",
+        "rows"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "format_cells",
+    "description": "Change how cells look. Only the properties given change; null clears one.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "description": "The table's id, from list_tables or create_table."
+        },
+        "range": {
+          "type": "string",
+          "description": "Such as A1:D1, or B:B for a column's cells in use. Separate several with commas, such as A2:D2,A4:D4,A6:D6, to format them all in one step."
+        },
+        "bold": {
+          "type": "boolean"
+        },
+        "italic": {
+          "type": "boolean"
+        },
+        "align": {
+          "enum": [
+            "Left",
+            "Center",
+            "Right",
+            null
+          ]
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Text color: Gray, Red, Orange, Yellow, Green, Teal, Blue, Purple, Pink, which suit light and dark mode, or a fixed one: Black, White, or a Tailwind color such as \"Sky 400\"."
+        },
+        "fill": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Background color: Gray, Red, Orange, Yellow, Green, Teal, Blue, Purple, Pink, which suit light and dark mode, or a fixed one: Black, White, or a Tailwind color such as \"Sky 400\"."
+        },
+        "format": {
+          "enum": [
+            "Auto",
+            "Number",
+            "Currency",
+            "Percent",
+            "Date",
+            "Text"
+          ]
+        },
+        "decimals": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 10
+        }
+      },
+      "required": [
+        "table",
+        "range"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "insert_rows_or_columns",
+    "description": "Insert empty rows or columns. Formulas follow the cells they name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "description": "The table's id, from list_tables or create_table."
+        },
+        "at": {
+          "type": "string",
+          "description": "A row number such as \"3\" or a column letter such as \"C\". The new ones go before it."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Default: 1."
+        }
+      },
+      "required": [
+        "table",
+        "at"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_rows_or_columns",
+    "description": "Delete whole rows or columns with everything in them. Formulas follow the cells they name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "description": "The table's id, from list_tables or create_table."
+        },
+        "at": {
+          "type": "string",
+          "description": "The first one to delete: a row number such as \"3\" or a column letter such as \"C\"."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Default: 1."
+        }
+      },
+      "required": [
+        "table",
+        "at"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "sort_rows",
+    "description": "Sort rows by one column.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "description": "The table's id, from list_tables or create_table."
+        },
+        "column": {
+          "type": "string",
+          "description": "Such as C."
+        },
+        "descending": {
+          "type": "boolean",
+          "description": "Default: false."
+        },
+        "range": {
+          "type": "string",
+          "description": "The cells to reorder, such as A2:D20. Default: the rows filled in from the top of the column, without the header or a total beneath them."
+        }
+      },
+      "required": [
+        "table",
+        "column"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_table",
+    "description": "Rename a table, keep its first row in view, or set column widths.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "description": "The table's id, from list_tables or create_table."
+        },
+        "title": {
+          "type": "string"
+        },
+        "header": {
+          "type": "boolean",
+          "description": "Keep the first row in view and out of sorting."
+        },
+        "widths": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 32,
+            "maximum": 800
+          },
+          "description": "Points by column, such as {\"A\": 180}. New columns are 104."
+        }
+      },
+      "required": [
+        "table"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "open_table",
+    "description": "Show a table in the window.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "description": "The table's id, from list_tables or create_table."
+        }
+      },
+      "required": [
+        "table"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  }
+]

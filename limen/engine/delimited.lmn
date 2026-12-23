@@ -1,0 +1,67 @@
+// CSV files and the tab-separated text spreadsheets exchange through the
+// clipboard. Std `csv` refuses a stray quote, which other programs do write.
+
+pub fn write(rows: List[List[Str]], sep: Str) -> Str {
+    let mut out = ""
+    for (i, row) in rows.with_index() {
+        if i > 0 { out = out + "\n" }
+        for (j, cell) in row.with_index() {
+            if j > 0 { out = out + sep }
+            if [sep, "\"", "\n", "\r"].any(|c| cell.contains(c)) {
+                out = out + "\"" + cell.replace("\"", "\"\"") + "\""
+            } else {
+                out = out + cell
+            }
+        }
+    }
+    out
+}
+
+// Reads quoted fields, any line ending, and one trailing newline.
+pub fn read(text: Str, sep: Str) -> List[List[Str]] {
+    let b = text.to_bytes()
+    let split = sep.to_bytes()[0]
+    let mut rows: List[List[Str]] = []
+    let mut row: List[Str] = []
+    let mut cell = ""
+    let mut quoted = false
+    let mut i = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    // the plain bytes not yet in `cell`
+    let mut from = i
+    while i < b.len() {
+        let c = b[i]
+        if quoted {
+            if c == 34 {
+                cell = cell + text.slice(from, i)
+                if (b.get(i + 1) ?? 0) == 34 {
+                    cell = cell + "\""
+                    i = i + 1
+                } else {
+                    quoted = false
+                }
+                from = i + 1
+            }
+        } else if c == 34 && from == i && cell == "" {
+            quoted = true
+            from = i + 1
+        } else if c == split {
+            row.push(cell + text.slice(from, i))
+            cell = ""
+            from = i + 1
+        } else if c == 10 || c == 13 {
+            cell = cell + text.slice(from, i)
+            if c == 13 && (b.get(i + 1) ?? 0) == 10 { i = i + 1 }
+            from = i + 1
+            if from < b.len() {
+                row.push(cell)
+                rows.push(row)
+                row = []
+                cell = ""
+            }
+        }
+        i = i + 1
+    }
+    row.push(cell + text.slice(from, b.len()))
+    rows.push(row)
+    rows
+}

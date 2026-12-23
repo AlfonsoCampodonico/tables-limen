@@ -1,0 +1,314 @@
+// The window: the platform's own menus, toolbar, sidebar and fields around
+// the grid's drawing, and what each of them does.
+use app/agent
+use app/commands
+use app/draw
+use app/edit
+use app/listing
+use app/pointer
+use app/state
+use app/store
+use app/tables
+use engine/refs
+use engine/sheet
+use engine/tint
+use engine/value
+use json
+use ui
+
+pub enum Msg {
+    // a command by its name
+    Do(Str),
+    Search(Str),
+    Hear(ui.Input),
+    // what came of the tasks: text to paste, a file's name and text, or what
+    // went wrong
+    Pasted(Str),
+    Picked(Str, Str),
+    Trouble(Str),
+    // an agent's call, and where its answer goes
+    Call(Str, json.Value, fn(agent.Reply) -> ()),
+}
+
+fn name(d: store.Doc) -> Str {
+    if d.title.trim() == "" { "Untitled" } else { d.title }
+}
+
+fn item(text: Str, keys: Str, id: Str) -> ui.Entry[Msg] { ui.Item(text, keys, Do(id)) }
+
+// Tick marks the command that is on.
+fn tick(text: Str, id: Str, on: Bool) -> ui.Entry[Msg] { ui.Tick(text, "", on, Do(id)) }
+
+fn off_unless[M](on: Bool, e: ui.Entry[M]) -> ui.Entry[M] {
+    if on { e } else { ui.Off(e) }
+}
+
+// The sort commands, which ask for the column when several are selected.
+fn sorts(a: state.App) -> List[ui.Entry[Msg]] {
+    let s = a.sheet()
+    let r = s.trim(a.sel().rect())
+    if r.cols() == 1 { return [item("Sort Ascending", "", "sort-up"), item("Sort Descending", "", "sort-down")] }
+    [("sort-up", "Sort Ascending By"), ("sort-down", "Sort Descending By")].map(|way| ui.Submenu(ui.Menu(way.1, (r.min.col..<r.max.col + 1).map(|c| {
+        let heading = if s.header { a.calc.display(s, refs.pos(c, 0)) } else { "" }
+        item("Column {refs.col_name(c)}" + if heading == "" { "" } else { " ({heading})" }, "", "{way.0}:{c}")
+    }))))
+}
+
+fn deletes(a: state.App) -> List[ui.Entry[Msg]] {
+    let r = a.sel().rect()
+    [
+        item(if r.rows() == 1 { "Delete Row" } else { "Delete {r.rows()} Rows" }, "", "delete-rows"),
+        item(if r.cols() == 1 { "Delete Column" } else { "Delete {r.cols()} Columns" }, "", "delete-cols"),
+    ]
+}
+
+fn inserts() -> List[ui.Entry[Msg]] {
+    [
+        item("Insert Row Above", "", "row-above"),
+        item("Insert Row Below", "", "row-below"),
+        item("Insert Column Before", "", "col-left"),
+        item("Insert Column After", "", "col-right"),
+    ]
+}
+
+fn cell_menu(a: state.App) -> List[ui.Entry[Msg]] {
+    [item("Cut", "", "cut"), item("Copy", "", "copy"), item("Paste", "", "paste"), ui.Line] + inserts() + [ui.Line] + sorts(a) + [
+        ui.Line,
+        item("Clear Contents", "", "clear"),
+        item("Clear Formatting", "", "clear-style"),
+    ] + deletes(a)
+}
+
+fn colors(title: Str, way: Str, now: Option[tint.Tint]) -> ui.Entry[Msg] {
+    let one = |t: tint.Tint| tick(tint.name(t), "{way}:{tint.name(t)}", now == Some(t))
+    let more = tint.hues().with_index().map(|h| ui.Submenu(ui.Menu(h.1.0, tint.steps().with_index().map(|n| tick("{h.1.0} {n.1}", "{way}:{h.1.0} {n.1}", now == Some(tint.Shade(h.0, n.0)))))))
+    ui.Submenu(ui.Menu(title, [tick("Default", "{way}:", now.is_none()), ui.Line] + tint.all().map(one) + [ui.Line, one(tint.Black), one(tint.White), ui.Line, ui.Submenu(ui.Menu("More", more))]))
+}
+
+fn menus(a: state.App) -> List[ui.Menu[Msg]] {
+    let st = a.style()
+    let format = a.shown_format()
+    let d = a.doc()
+    let kept = a.deleted.map(|x| item("Recover “{name(x.doc)}”", "", "restore:{x.doc.id}"))
+    let gone = a.deleted.map(|x| item("Delete “{name(x.doc)}” for Good", "", "purge:{x.doc.id}"))
+    [
+        ui.Menu("File", [
+            item("New Table", "N", "new"),
+            item("Duplicate Table", "", "duplicate"),
+            ui.Line,
+            item("Import CSV…", "O", "import"),
+            item("Export CSV…", "shift+E", "export"),
+            item("Copy Table as CSV", "", "copy-csv"),
+            ui.Line,
+            item("Delete Table", "", "delete"),
+            off_unless(!kept.is_empty(), ui.Submenu(ui.Menu("Recently Deleted", kept + [ui.Line] + gone))),
+        ]),
+        ui.Menu("Edit", [
+            off_unless(!d.undo.is_empty() || !a.undeletes.is_empty(), item("Undo", "Z", "undo")),
+            off_unless(!d.redo.is_empty(), item("Redo", "shift+Z", "redo")),
+            ui.Line,
+            item("Cut", "X", "cut"),
+            item("Copy", "C", "copy"),
+            item("Paste", "V", "paste"),
+            item("Select All", "A", "select-all"),
+            ui.Line,
+            item("Fill Down", "D", "fill-down"),
+            item("Fill Right", "R", "fill-right"),
+            ui.Line,
+            item("Clear Contents", "", "clear"),
+            item("Clear Formatting", "", "clear-style"),
+        ]),
+        ui.Menu("Format", [
+            ui.Tick("Bold", "B", st.bold, Do("bold")),
+            ui.Tick("Italic", "I", st.italic, Do("italic")),
+            ui.Line,
+            tick("Align Left", "left", st.align == Some(sheet.Left)),
+            tick("Center", "center", st.align == Some(sheet.Center)),
+            tick("Align Right", "right", st.align == Some(sheet.Right)),
+            ui.Line,
+            colors("Text Color", "color", st.color),
+            colors("Fill Color", "fill", st.fill),
+            ui.Line,
+            tick("Automatic", "auto", format == value.Auto),
+            tick("Number", "number", format == value.Number),
+            tick("Currency", "currency", format == value.Currency),
+            tick("Percent", "percent", format == value.Percent),
+            tick("Date", "date", format == value.Date),
+            tick("Plain Text", "text", format == value.Text),
+            ui.Line,
+            item("More Decimals", "", "more-decimals"),
+            item("Fewer Decimals", "", "fewer-decimals"),
+        ]),
+        ui.Menu("Table", inserts() + [ui.Line] + deletes(a) + [ui.Line] + sorts(a) + [
+            ui.Line,
+            tick("Keep First Row in View", "header", a.sheet().header),
+            ui.Line,
+            item("Sum", "", "sum"),
+            item("Average", "", "average"),
+            item("Count", "", "count"),
+            item("Minimum", "", "min"),
+            item("Maximum", "", "max"),
+        ]),
+    ]
+}
+
+fn tools() -> List[ui.Tool[Msg]] {
+    [
+        ui.Action(ui.Plus, "New Table", Do("new")),
+        ui.Space,
+        ui.Action(ui.Undo, "Undo", Do("undo")),
+        ui.Action(ui.Redo, "Redo", Do("redo")),
+        ui.Space,
+        ui.Action(ui.Bold, "Bold", Do("bold")),
+        ui.Action(ui.Italic, "Italic", Do("italic")),
+        ui.Action(ui.AlignLeft, "Align Left", Do("left")),
+        ui.Action(ui.AlignMiddle, "Center", Do("center")),
+        ui.Action(ui.AlignRight, "Align Right", Do("right")),
+        ui.Space,
+        ui.Action(ui.Money, "Currency", Do("currency")),
+        ui.Action(ui.Percent, "Percent", Do("percent")),
+        ui.Action(ui.Sum, "Sum", Do("sum")),
+    ]
+}
+
+pub fn view(a: state.App) -> ui.Node[Msg] {
+    let listed = a.listed()
+    let ids = listed.map(|d| d.id)
+    let mut at = -1
+    for (i, id) in ids.with_index() {
+        if id == a.doc().id { at = i }
+    }
+    let places = listed.map(|d| ui.Noted(name(d), "{listing.when(a, d.modified)}   {listing.preview(a, d)}"))
+    let rest = ui.Canvas(draw.board(a, commands.claims(a)), "Cells", cell_menu(a), |i| Hear(i))
+    ui.Menus(menus(a), ui.Toolbar(tools(), ui.Sidebar(places, at, |i| Do("open:{ids.get(i) ?? ""}"), ui.Searched(a.search, "Search", |s| Search(s), rest))))
+}
+
+// What is typed in the title.
+fn name_it(mut a: state.App, what: ui.Input) -> Bool {
+    match what {
+        ui.Edited(text, from, to) => {
+            a.title = text
+            a.naming = Some((from, to))
+            edit.rename(mut a)
+        },
+        ui.Pressed(_, _) => { a.naming = None },
+        _ => { return false },
+    }
+    true
+}
+
+fn hear(mut a: state.App, what: ui.Input) {
+    if a.naming.is_some() && name_it(mut a, what) { return }
+    let top = draw.top_h()
+    match what {
+        ui.Sized(w, h) => {
+            a.view.width = w
+            a.view.height = h - top
+            a.scroll(0.0, 0.0)
+        },
+        ui.Down(x, y, clicks, held) => {
+            a.trouble = ""
+            a.naming = None
+            if let Some(i) = draw.option_at(a, x, y) {
+                edit.complete(mut a, edit.completions(a)[i])
+            } else if y < draw.title_h() {
+                edit.settle(mut a)
+                a.naming = Some((0, a.title.len()))
+            } else if y < top {
+                if a.editing.is_none() { edit.begin(mut a, state.InBar, None) }
+            } else {
+                pointer.press(mut a, x, y - top, clicks, held.shift)
+            }
+        },
+        ui.Moved(x, y) => pointer.drag(mut a, x, y - top),
+        ui.Up(_, _) => pointer.release(mut a),
+        ui.Aside(x, y) => if y >= top { pointer.aside(mut a, x, y - top) },
+        ui.Wheel(dx, dy) => a.scroll(dx, dy),
+        ui.Pressed(name, held) => {
+            a.trouble = ""
+            commands.key(mut a, name, commands.Mods { shift: held.shift, alt: held.alt, command: held.command })
+        },
+        ui.Edited(text, from, to) => edit.typed(mut a, text, from, to),
+        _ => {},
+    }
+}
+
+pub fn step(mut a: state.App, m: Msg) {
+    act(mut a, m)
+    listing.refresh(mut a)
+    draw.prepare(mut a)
+}
+
+fn act(mut a: state.App, m: Msg) {
+    match m {
+        Do(id) => {
+            a.trouble = ""
+            let _ = commands.command(mut a, id)
+        },
+        Search(s) => { a.search = s },
+        Hear(what) => hear(mut a, what),
+        Pasted(text) => commands.paste(mut a, text),
+        Picked(name, text) => commands.import(mut a, name, text),
+        Trouble(why) => { a.trouble = why },
+        Call(tool, args, answer) => answer(agent.call(mut a, tool, args)),
+    }
+}
+
+fn open() -> ui.Trial[state.App, Msg] {
+    let mut t = ui.start(state.launch(None, 5_000_000_000, 0), view, step)
+    assert(t.hear("Cells", ui.Sized(900.0, 600.0)))
+    t
+}
+
+fn types(mut t: ui.Trial[state.App, Msg], keys: List[Str]) {
+    for k in keys { assert(t.hear("Cells", ui.Pressed(k, ui.held(false, false, false)))) }
+}
+
+test "type, undo, and open another table" {
+    let mut t = open()
+    types(mut t, ["Down", "Down", "x"])
+    assert_eq(t.state.editing?.text, Some("x"))
+    assert(t.hear("Cells", ui.Edited("xyz", 3, 3)))
+    types(mut t, ["Enter"])
+    assert_eq(t.state.sheet().input(refs.pos(0, 2)), "xyz")
+    assert(t.menu("Undo"))
+    assert_eq(t.state.sheet().input(refs.pos(0, 2)), "Groceries")
+    assert(t.choose("Reading List"))
+    assert_eq(t.state.doc().id, "books")
+    assert(t.hear("Cells", ui.Down(40.0, 20.0, 1, ui.held(false, false, false))))
+    assert(t.hear("Cells", ui.Edited("Books", 5, 5)))
+    types(mut t, ["Enter"])
+    assert_eq(t.state.naming, None)
+    assert_eq(t.state.docs[0].title, "Books")
+    assert(t.enter("Search", "lisbon"))
+    assert_eq(t.state.listed().len(), 1)
+}
+
+test "press the bar, pick an option, and use the menu of the other button" {
+    let mut t = open()
+    let none = ui.held(false, false, false)
+    assert(t.hear("Cells", ui.Down(300.0, 50.0, 1, none)))
+    assert_eq(t.state.editing?.place, Some(state.InBar))
+    assert(t.hear("Cells", ui.Edited("=av", 3, 3)))
+    assert(t.hear("Cells", ui.Down(110.0, 75.0, 1, none)))
+    assert_eq(t.state.editing?.text, Some("=AVERAGE("))
+    types(mut t, ["Escape"])
+    assert(t.hear("Cells", ui.Aside(60.0, 70.0 + 24.0 + 26.0 * 4.0 + 5.0)))
+    assert_eq(t.state.sel().active, refs.pos(0, 4))
+    assert(t.menu("Delete Row"))
+    assert_eq(t.state.sheet().input(refs.pos(0, 4)), "Internet")
+    assert(t.menu("Delete Table"))
+    assert(t.menu("Recover “Monthly Budget”"))
+    assert_eq(t.state.doc().id, "budget")
+}
+
+test "an agent's call is answered" {
+    let mut t = open()
+    let answer: Chan[agent.Reply] = channel(1)
+    t.tell(Call("open_table", json.Obj([json.field("table", json.Str("trip"))]), |r| answer.send(r)))
+    assert(match answer.recv() {
+        Some(r) => r.is_ok(),
+        None => false,
+    })
+    assert_eq(t.state.doc().id, "trip")
+}

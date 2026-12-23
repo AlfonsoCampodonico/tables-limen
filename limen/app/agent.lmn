@@ -1,0 +1,497 @@
+// What a local agent can do to the tables. Each call is one step a person can
+// undo.
+use app/edit
+use app/state
+use app/tables
+use engine/catalog
+use engine/parse
+use engine/refs
+use engine/run
+use engine/sheet
+use engine/tint
+use engine/value
+use json
+
+// The most cells one read returns.
+fn read_limit() -> Int { 5_000 }
+
+// The most cells one call may format beyond the ones in use, each of which it
+// creates.
+fn format_limit() -> Int { 20_000 }
+
+// The most formula results or errors one edit reports.
+fn report_limit() -> Int { 100 }
+
+pub type Reply = Result[json.Value, Str]
+
+pub fn instructions() -> Str {
+    let names = catalog.all().map(|f| f.name).join(", ")
+    "Tables is a small spreadsheet app on this computer. Edits appear in its window at once, and the person can undo each call with Command-Z. Cells are named as in Excel: B2, A1:C9, A:A. Use formulas for anything computed, so the table stays live. Right after create_table, call open_table, so the person watches it take shape. The title already shows above the cells, so leave it out of them. =SPARK(B2:M2) draws a small trend line inside its cell; there are no other charts, merged cells, or formulas that read other tables. Functions: {names}."
+}
+
+// The tools' names, descriptions and schemas.
+pub fn tools() -> json.Value { json.parse(embed("tools.json")) ?? panic("tools.json is not JSON") }
+
+// ---------- arguments ----------
+
+fn object(fields: List[(Str, json.Value)]) -> json.Value { json.Obj(fields.map(|f| json.field(f.0, f.1))) }
+
+fn opt_str(args: json.Value, key: Str) -> Result[Option[Str], Str] {
+    match args.get(key) {
+        None | Some(json.Null) => Ok(None),
+        Some(json.Str(s)) => Ok(Some(s)),
+        _ => Err("{key} has to be text."),
+    }
+}
+
+fn need_str(args: json.Value, key: Str) -> Result[Str, Str] {
+    match opt_str(args, key)? {
+        Some(s) => Ok(s),
+        None => Err("missing field `{key}`"),
+    }
+}
+
+fn opt_bool(args: json.Value, key: Str) -> Result[Option[Bool], Str] {
+    match args.get(key) {
+        None | Some(json.Null) => Ok(None),
+        Some(json.Bool(b)) => Ok(Some(b)),
+        _ => Err("{key} has to be true or false."),
+    }
+}
+
+fn opt_int(args: json.Value, key: Str) -> Result[Option[Int], Str] {
+    match args.get(key) {
+        None | Some(json.Null) => Ok(None),
+        Some(v) => match v.as_int() {
+            Some(n) if n >= 0 => Ok(Some(n)),
+            _ => Err("{key} has to be a whole number."),
+        },
+    }
+}
+
+// One of the names a property may have, or null to clear it. The outer None
+// is a property left out.
+fn named[T](args: json.Value, key: Str, read: fn(Str) -> Option[T]) -> Result[Option[Option[T]], Str] {
+    match args.get(key) {
+        None => Ok(None),
+        Some(json.Null) => Ok(Some(None)),
+        Some(json.Str(s)) => match read(s) {
+            Some(v) => Ok(Some(Some(v))),
+            None => Err("{key} can’t be {json.quote(s)}."),
+        },
+        _ => Err("{key} has to be text or null."),
+    }
+}
+
+fn rows_of(args: json.Value) -> Result[List[List[json.Value]], Str] {
+    let Some(v) = args.get("rows") else { return Ok([]) }
+    let mut out: List[List[json.Value]] = []
+    for row in match v.as_list() {
+        Some(rows) => rows,
+        None => { return Err("rows has to be a list of rows.") },
+    } {
+        match row {
+            json.Arr(cells) => {
+                if cells.any(|c| match c {
+                    json.Arr(_) | json.Obj(_) => true,
+                    _ => false,
+                }) { return Err("A cell has to be text, a number, true, false or null.") }
+                out.push(cells)
+            },
+            _ => { return Err("Each row has to be a list of cells.") },
+        }
+    }
+    Ok(out)
+}
+
+fn known(args: json.Value, keys: List[Str]) -> Result[(), Str] {
+    match args {
+        json.Obj(fields) => match fields.find(|f| !keys.contains(f.key)) {
+            Some(f) => Err("unknown field `{f.key}`, expected {if keys.is_empty() { "none" } else { "one of " + keys.map(|k| "`{k}`").join(", ") }}"),
+            None => Ok(()),
+        },
+        _ => Err("The arguments have to be an object."),
+    }
+}
+
+// The index of a table. Names repeat, so only an id will do.
+fn find(a: state.App, args: json.Value) -> Result[Int, Str] {
+    let id = need_str(args, "table")?
+    match a.index_of(id) {
+        Some(i) => Ok(i),
+        None => Err("There is no table with the id {json.quote(id)}. Call list_tables for ids."),
+    }
+}
+
+// Refuses to move cells around under a half-typed entry, which would land in
+// the wrong place.
+fn not_typing(a: state.App, i: Int) -> Result[(), Str] {
+    if i == a.open && a.editing.is_some() { return Err("The person is typing in a cell of this table. Try again shortly.") }
+    Ok(())
+}
+
+fn rect(range: Str) -> Result[refs.Rect, Str] {
+    let input = "=" + range.trim()
+    let found = parse.references(input)
+    if found.len() == 1 && found[0].1 == 1 && found[0].2 == input.len() {
+        Ok(found[0].0.rect())
+    } else {
+        Err("{json.quote(range)} isn’t a range. Write one like B2 or A1:D20.")
+    }
+}
+
+fn cell(name: Str) -> Result[refs.Pos, Str] {
+    let r = rect(name)?
+    if r.is_single() { Ok(r.min) } else { Err("{json.quote(name)} isn’t a single cell.") }
+}
+
+fn column(name: Str) -> Result[Int, Str] {
+    match refs.col_index(name.trim()) {
+        Some(c) => Ok(c),
+        None => Err("{json.quote(name)} isn’t a column. Write one like C."),
+    }
+}
+
+// The cells from A1 to the last one in use.
+fn used(s: sheet.Sheet) -> Option[refs.Rect] {
+    let (cols, rows) = s.used()
+    if cols > 0 { Some(refs.rect(refs.pos(0, 0), refs.pos(cols - 1, rows - 1))) } else { None }
+}
+
+fn used_name(s: sheet.Sheet) -> json.Value {
+    match used(s) {
+        Some(r) => json.Str(r.name()),
+        None => json.Null,
+    }
+}
+
+// A table's current results.
+fn results(a: state.App, i: Int) -> sheet.Calc {
+    if i == a.open { return a.calc }
+    let mut c = sheet.no_calc()
+    c.run(a.docs[i].sheet, a.serial())
+    c
+}
+
+// ---------- the tools ----------
+
+// Runs one tool.
+pub fn call(mut a: state.App, tool: Str, args: json.Value) -> Reply {
+    match tool {
+        "list_tables" => {
+            known(args, [])?
+            Ok(object([("tables", json.Arr(a.docs.with_index().map(|d| object([
+                ("id", json.Str(d.1.id)),
+                ("title", json.Str(d.1.title)),
+                ("used", used_name(d.1.sheet)),
+                ("on_screen", json.Bool(d.0 == a.open)),
+            ]))))]))
+        },
+        "read_table" => read(a, args),
+        "create_table" => create(mut a, args),
+        "write_cells" => write(mut a, args),
+        "format_cells" => format(mut a, args),
+        "insert_rows_or_columns" => lines(mut a, args, false),
+        "delete_rows_or_columns" => lines(mut a, args, true),
+        "sort_rows" => sort(mut a, args),
+        "update_table" => update(mut a, args),
+        "open_table" => {
+            known(args, ["table"])?
+            let i = find(a, args)?
+            not_typing(a, a.open)?
+            let id = a.docs[i].id
+            tables.open(mut a, id)
+            Ok(object([("id", json.Str(id))]))
+        },
+        _ => Err("There is no tool named {tool}."),
+    }
+}
+
+fn read(a: state.App, args: json.Value) -> Reply {
+    known(args, ["table", "range", "styles"])?
+    let i = find(a, args)?
+    let asked = match opt_str(args, "range")? {
+        Some(s) => Some(rect(s)?),
+        None => None,
+    }
+    let with_styles = opt_bool(args, "styles")? ?? false
+    let d = a.docs[i]
+    let s = d.sheet
+    let mut out = [("id", json.Str(d.id)), ("title", json.Str(d.title)), ("header", json.Bool(s.header)), ("used", used_name(s))]
+    let wanted = match used(s) {
+        Some(u) => {
+            let r = asked ?? u
+            if r.min.col <= u.max.col && r.min.row <= u.max.row {
+                Some(refs.rect(r.min, refs.pos(r.max.col.min(u.max.col), r.max.row.min(u.max.row))))
+            } else {
+                None
+            }
+        },
+        None => None,
+    }
+    let Some(all) = wanted else {
+        out.push(("rows", json.Arr([])))
+        return Ok(object(out))
+    }
+    let last = all.max.row
+    let r = refs.rect(all.min, refs.pos(all.max.col, last.min(all.min.row + (read_limit() / all.cols()).max(1) - 1)))
+    let c = results(a, i)
+    let mut inputs: List[(Str, json.Value)] = []
+    let mut styles: List[(Str, json.Value)] = []
+    let mut rows: List[json.Value] = []
+    for row in r.min.row..<r.max.row + 1 {
+        let mut cells: List[json.Value] = []
+        for col in r.min.col..<r.max.col + 1 {
+            let p = refs.pos(col, row)
+            let shown = c.display(s, p)
+            if s.input(p) != shown { inputs.push((p.name(), json.Str(s.input(p)))) }
+            if with_styles && s.style(p) != sheet.plain() { styles.push((p.name(), json.to_value(s.style(p)))) }
+            cells.push(json.Str(shown))
+        }
+        rows.push(json.Arr(cells))
+    }
+    out = out + [("range", json.Str(r.name())), ("rows", json.Arr(rows)), ("inputs", object(inputs))]
+    if with_styles { out.push(("styles", object(styles))) }
+    if r.max.row < last {
+        let rest = refs.rect(refs.pos(r.min.col, r.max.row + 1), refs.pos(r.max.col, last))
+        out.push(("more", json.Str("Read {rest.name()} for the rest.")))
+    }
+    Ok(object(out))
+}
+
+// The cells `rows` covers from `start`, or None when there are none.
+fn block(start: refs.Pos, rows: List[List[json.Value]]) -> Result[Option[refs.Rect], Str] {
+    let w = rows.map(|r| r.len()).max() ?? 0
+    if w == 0 { return Ok(None) }
+    if start.col + w > refs.max_cols() || start.row + rows.len() > refs.max_rows() {
+        return Err("That runs past the last cell a table can have, {refs.pos(refs.max_cols() - 1, refs.max_rows() - 1).name()}.")
+    }
+    Ok(Some(refs.rect(start, refs.pos(start.col + w - 1, start.row + rows.len() - 1))))
+}
+
+fn enter(mut s: sheet.Sheet, start: refs.Pos, rows: List[List[json.Value]]) {
+    for (r, row) in rows.with_index() {
+        for (c, v) in row.with_index() {
+            let input = match v {
+                json.Null => { continue },
+                json.Str(s) => edit.tidy(s),
+                json.Bool(b) => if b { "TRUE" } else { "FALSE" },
+                other => json.stringify(other),
+            }
+            s.enter(refs.pos(start.col + c, start.row + r), input)
+        }
+    }
+}
+
+// What an agent needs to check an edit: the formulas it wrote, and every
+// error in the table.
+fn report(a: state.App, id: Str, wrote: Option[refs.Rect]) -> Reply {
+    let i = a.index_of(id) ?? panic("the table was just changed")
+    let s = a.docs[i].sheet
+    let c = results(a, i)
+    let mut out = [("id", json.Str(id)), ("title", json.Str(a.docs[i].title))]
+    if let Some(r) = wrote {
+        let formulas = s.filled(r).filter(|p| s.cell(p).is_formula()).take(report_limit())
+        out.push(("range", json.Str(r.name())))
+        out.push(("results", object(formulas.map(|p| (p.name(), json.Str(c.display(s, p)))))))
+    }
+    let mut errors: List[(Str, json.Value)] = []
+    for (p, v) in c.values.entries() {
+        if errors.len() == report_limit() { break }
+        if let value.Fault(e) = v.value { errors.push((p.name(), json.Str("{e.text()} {e.explain()}"))) }
+    }
+    if !errors.is_empty() { out.push(("errors", object(errors))) }
+    Ok(object(out))
+}
+
+fn create(mut a: state.App, args: json.Value) -> Reply {
+    known(args, ["title", "rows", "header"])?
+    let title = need_str(args, "title")?
+    let rows = rows_of(args)?
+    let start = refs.pos(0, 0)
+    let wrote = block(start, rows)?
+    let mut s = sheet.new()
+    s.header = opt_bool(args, "header")? ?? false
+    enter(mut s, start, rows)
+    a.add_doc(title.trim(), s)
+    a.undeletes = []
+    report(a, a.docs[0].id, wrote)
+}
+
+fn write(mut a: state.App, args: json.Value) -> Reply {
+    known(args, ["table", "start", "rows"])?
+    let i = find(a, args)?
+    let start = cell(need_str(args, "start")?)?
+    if args.get("rows").is_none() { return Err("missing field `rows`") }
+    let rows = rows_of(args)?
+    let wrote = block(start, rows)?
+    let id = a.docs[i].id
+    a.change_at(i, |mut s: sheet.Sheet| enter(mut s, start, rows))
+    report(a, id, wrote)
+}
+
+fn format(mut a: state.App, args: json.Value) -> Reply {
+    known(args, ["table", "range", "bold", "italic", "align", "color", "fill", "format", "decimals"])?
+    let i = find(a, args)?
+    let range = need_str(args, "range")?
+    let s = a.docs[i].sheet
+    let mut rects: List[refs.Rect] = []
+    for part in range.split(",") { rects.push(s.trim(rect(part)?)) }
+    let u = used(s)
+    let fresh = rects.filter(|r| !(u.map(|u| u.contains(r.max)) ?? false)).sum_by(|r| r.cols() * r.rows())
+    if fresh > format_limit() { return Err("{range.trim()} is too many cells to format at once.") }
+    let bold = opt_bool(args, "bold")?
+    let italic = opt_bool(args, "italic")?
+    let align = named(args, "align", |s| [sheet.Left, sheet.Center, sheet.Right].find(|x| "{x}" == s))?
+    let color = named(args, "color", |s| tint.from_name(s).ok())?
+    let fill = named(args, "fill", |s| tint.from_name(s).ok())?
+    let kind = named(args, "format", |s| [value.Auto, value.Number, value.Currency, value.Percent, value.Date, value.Text].find(|x| "{x}" == s))?
+    let decimals = match args.get("decimals") {
+        None => None,
+        Some(_) => Some(opt_int(args, "decimals")?),
+    }
+    if (decimals ?? None) ?? 0 > 10 { return Err("decimals goes up to 10.") }
+    let id = a.docs[i].id
+    let restyle = |st: sheet.Style| {
+        let mut st = st
+        st.bold = bold ?? st.bold
+        st.italic = italic ?? st.italic
+        st.align = align ?? st.align
+        st.color = color ?? st.color
+        st.fill = fill ?? st.fill
+        if let Some(f) = kind ?? None {
+            st.format = f
+            st.decimals = None
+        }
+        st.decimals = decimals ?? st.decimals
+        st
+    }
+    a.change_at(i, |mut s: sheet.Sheet| {
+        for r in rects { s.restyle(r, restyle) }
+    })
+    report(a, id, None)
+}
+
+fn lines(mut a: state.App, args: json.Value, delete: Bool) -> Reply {
+    known(args, ["table", "at", "count"])?
+    let i = find(a, args)?
+    not_typing(a, i)?
+    let name = need_str(args, "at")?
+    let (cols, at) = match name.trim().parse_int() {
+        Some(n) if n >= 1 && n <= refs.max_rows() => (false, n - 1),
+        Some(n) => { return Err("There is no row {n}.") },
+        None => (true, column(name)?),
+    }
+    let most = if cols { refs.max_cols() } else { refs.max_rows() }
+    let count = (opt_int(args, "count")? ?? 1).min(most)
+    let (used_cols, used_rows) = a.docs[i].sheet.used()
+    if !delete && (if cols { used_cols } else { used_rows }) + count > most { return Err("That would push cells off the end of the table.") }
+    let id = a.docs[i].id
+    let edit = refs.Splice { cols, at, count: if delete { -count } else { count } }
+    a.change_at(i, |mut s: sheet.Sheet| s.splice(edit))
+    report(a, id, None)
+}
+
+fn sort(mut a: state.App, args: json.Value) -> Reply {
+    known(args, ["table", "column", "descending", "range"])?
+    let i = find(a, args)?
+    not_typing(a, i)?
+    let col = column(need_str(args, "column")?)?
+    let descending = opt_bool(args, "descending")? ?? false
+    let s = a.docs[i].sheet
+    let region = match opt_str(args, "range")? {
+        Some(range) => {
+            let r = rect(range)?
+            let (cols, rows) = s.used()
+            if col < r.min.col || col > r.max.col { return Err("{r.name()} doesn’t include column {refs.col_name(col)}.") }
+            let max = refs.pos(r.max.col.min(cols.max(1) - 1), r.max.row.min(rows.max(1) - 1))
+            if r.min.col <= max.col && r.min.row < max.row { Some(refs.rect(r.min, max)) } else { None }
+        },
+        None => s.sort_region(refs.pos(col, if s.header { 1 } else { 0 })),
+    }
+    let Some(region) = region else { return Err("There aren’t two filled rows there to sort.") }
+    let values = results(a, i).values
+    let id = a.docs[i].id
+    a.change_at(i, |mut s: sheet.Sheet| s.sort(region, col, descending, values))
+    match report(a, id, None)? {
+        json.Obj(fields) => Ok(json.Obj(fields + [json.field("sorted", json.Str(region.name()))])),
+        other => Ok(other),
+    }
+}
+
+fn update(mut a: state.App, args: json.Value) -> Reply {
+    known(args, ["table", "title", "header", "widths"])?
+    let i = find(a, args)?
+    let id = a.docs[i].id
+    let header = opt_bool(args, "header")?
+    let mut widths: List[(Int, Float)] = []
+    match args.get("widths") {
+        None | Some(json.Null) => {},
+        Some(json.Obj(fields)) => {
+            for f in fields {
+                let Some(w) = f.value.as_num() else { return Err("A width has to be a number.") }
+                widths.push((column(f.key)?, w))
+            }
+        },
+        _ => { return Err("widths has to be an object.") },
+    }
+    if let Some(title) = opt_str(args, "title")? { tables.rename_at(mut a, i, title.trim())? }
+    let i = a.index_of(id) ?? 0
+    a.change_at(i, |mut s: sheet.Sheet| {
+        s.header = header ?? s.header
+        for (col, w) in widths { s.set_width(col, w) }
+    })
+    report(a, id, None)
+}
+
+fn does(mut a: state.App, tool: Str, args: Str) -> Str {
+    match call(mut a, tool, json.parse(args) ?? panic("not JSON: {args}")) {
+        Ok(v) => json.stringify(v),
+        Err(e) => e,
+    }
+}
+
+test "an agent makes, fills and formats a table" {
+    let mut a = state.launch(None, 5_000_000_000, 0)
+    assert_eq(does(mut a, "create_table", "\{\"title\": \"Quotes\", \"header\": true, \"rows\": [[\"Who\", \"Price\"], [\"Ann\", 30], [\"Bo\", \"$20\"], [null, \"=sum(b2:b3\"]]}"), "\{\"id\":\"5000000000\",\"title\":\"Quotes\",\"range\":\"A1:B4\",\"results\":\{\"B4\":\"$50.00\"}}")
+    assert_eq((a.docs[0].title, a.doc().id), ("Quotes", "budget"))
+    let t = |s: Str| "\{\"table\": \"5000000000\", {s}}"
+    assert_eq(does(mut a, "write_cells", t("\"start\": \"C1\", \"rows\": [[\"=1/0\", true]]")), "\{\"id\":\"5000000000\",\"title\":\"Quotes\",\"range\":\"C1:D1\",\"results\":\{\"C1\":\"#DIV/0!\"},\"errors\":\{\"C1\":\"#DIV/0! {value.Div0.explain()}\"}}")
+    assert(!does(mut a, "format_cells", t("\"range\": \"A1:B1, B4\", \"bold\": true, \"fill\": \"sky-400\", \"align\": \"Center\"")).contains("isn’t"))
+    let st = a.docs[0].sheet.style(refs.pos(1, 3))
+    assert_eq((st.bold, st.align, st.format), (true, Some(sheet.Center), value.Auto))
+    let _ = does(mut a, "format_cells", t("\"range\": \"B4\", \"align\": null"))
+    assert_eq(a.docs[0].sheet.style(refs.pos(1, 3)).align, None)
+    assert(does(mut a, "sort_rows", t("\"column\": \"B\"")).ends_with("\"sorted\":\"A2:D3\"}"))
+    let _ = does(mut a, "insert_rows_or_columns", t("\"at\": \"2\""))
+    assert_eq(does(mut a, "read_table", t("\"range\": \"A2:B9\"")), "\{\"id\":\"5000000000\",\"title\":\"Quotes\",\"header\":true,\"used\":\"A1:D5\",\"range\":\"A2:B5\",\"rows\":[[\"\",\"\"],[\"Bo\",\"$20.00\"],[\"Ann\",\"30\"],[\"\",\"$50.00\"]],\"inputs\":\{\"B3\":\"$20\",\"B5\":\"=SUM(B3:B4)\"}}")
+    let _ = does(mut a, "update_table", t("\"title\": \"Three quotes\", \"widths\": \{\"A\": 180}"))
+    assert_eq((a.docs[0].title, a.docs[0].sheet.width(0)), ("Three quotes", 180.0))
+    let _ = does(mut a, "open_table", t("\"table\": \"5000000000\"").replace(", \"table\": \"5000000000\"", ""))
+    assert_eq(a.doc().title, "Three quotes")
+}
+
+test "an agent's mistakes are said and change nothing" {
+    let mut a = state.launch(None, 5_000_000_000, 0)
+    let before = a.docs
+    for (tool, args, says) in [
+        ("read_table", "\{\"table\": \"nope\"}", "There is no table with the id \"nope\"."),
+        ("read_table", "\{\"table\": \"trip\", \"range\": \"banana split\"}", "isn’t a range"),
+        ("read_table", "\{\"table\": \"trip\", \"rnage\": \"A1\"}", "unknown field `rnage`"),
+        ("write_cells", "\{\"table\": \"trip\", \"start\": \"A1:B2\", \"rows\": []}", "isn’t a single cell"),
+        ("write_cells", "\{\"table\": \"trip\", \"start\": \"ZZ1\", \"rows\": [[1, 2]]}", "runs past the last cell"),
+        ("format_cells", "\{\"table\": \"trip\", \"range\": \"A1\", \"color\": \"mud\"}", "color can’t be \"mud\""),
+        ("format_cells", "\{\"table\": \"trip\", \"range\": \"A1\", \"decimals\": 11}", "decimals goes up to 10"),
+        ("format_cells", "\{\"table\": \"trip\", \"range\": \"B2:ZZ90000\", \"bold\": true}", "too many cells"),
+        ("delete_rows_or_columns", "\{\"table\": \"trip\", \"at\": \"0\"}", "There is no row 0."),
+        ("sort_rows", "\{\"table\": \"trip\", \"column\": \"A\", \"range\": \"B2:C4\"}", "doesn’t include column A"),
+        ("create_table", "\{}", "missing field `title`"),
+        ("drop_table", "\{}", "There is no tool named drop_table."),
+    ] {
+        let said = does(mut a, tool, args)
+        assert_eq((tool, args, said.contains(says), if said.contains(says) { "" } else { said }), (tool, args, true, ""))
+    }
+    assert_eq(a.docs, before)
+    edit.begin(mut a, state.InCell, Some("half"))
+    assert(does(mut a, "delete_rows_or_columns", "\{\"table\": \"budget\", \"at\": \"1\"}").contains("typing"))
+}

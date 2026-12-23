@@ -1,0 +1,346 @@
+// Cell values, what typed text means, and how values are written out.
+use date
+use maths
+use words
+
+pub enum ErrorKind {
+    Div0,
+    WrongType,
+    NoRef,
+    NoName,
+    NotNum,
+    NA,
+    Circular,
+    Broken,
+}
+
+pub fn error_kinds() -> List[ErrorKind] { [Div0, WrongType, NoRef, NoName, NotNum, NA, Circular, Broken] }
+
+pub fn text(self: ErrorKind) -> Str {
+    match self {
+        Div0 => "#DIV/0!",
+        WrongType => "#VALUE!",
+        NoRef => "#REF!",
+        NoName => "#NAME?",
+        NotNum => "#NUM!",
+        NA => "#N/A",
+        Circular => "#CIRC!",
+        Broken => "#ERROR!",
+    }
+}
+
+pub fn explain(self: ErrorKind) -> Str {
+    match self {
+        Div0 => "This formula divides by zero.",
+        WrongType => "A value in this formula is the wrong type.",
+        NoRef => "This formula refers to a cell that no longer exists.",
+        NoName => "This formula uses a name Tables doesn’t know.",
+        NotNum => "This formula’s result isn’t a valid number.",
+        NA => "No match was found.",
+        Circular => "This formula refers to itself.",
+        Broken => "This formula isn’t complete.",
+    }
+}
+
+pub type Res[T] = Result[T, ErrorKind]
+
+pub enum Value {
+    Empty,
+    Num(Float),
+    Words(Str),
+    Truth(Bool),
+    Fault(ErrorKind),
+    // Numbers drawn as a small line.
+    Spark(List[Float]),
+}
+
+pub fn num(n: Float) -> Value {
+    if maths.is_finite(n) { Num(n) } else { Fault(NotNum) }
+}
+
+pub fn is_empty(self: Value) -> Bool {
+    match self {
+        Empty => true,
+        _ => false,
+    }
+}
+
+pub fn as_num(self: Value) -> Res[Float] {
+    match self {
+        Empty => Ok(0.0),
+        Num(n) => Ok(n),
+        Truth(b) => Ok(if b { 1.0 } else { 0.0 }),
+        Fault(e) => Err(e),
+        Words(s) => match read(s).0 {
+            Num(n) => Ok(n),
+            _ => Err(WrongType),
+        },
+        Spark(_) => Err(WrongType),
+    }
+}
+
+pub fn as_bool(self: Value) -> Res[Bool] {
+    match self {
+        Empty => Ok(false),
+        Num(n) => Ok(n != 0.0),
+        Truth(b) => Ok(b),
+        Fault(e) => Err(e),
+        Words(s) => match s.to_lower() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(WrongType),
+        },
+        Spark(_) => Err(WrongType),
+    }
+}
+
+pub fn as_text(self: Value) -> Res[Str] {
+    match self {
+        Empty => Ok(""),
+        Num(n) => Ok(general(n, 15)),
+        Truth(b) => Ok(if b { "TRUE" } else { "FALSE" }),
+        Words(s) => Ok(s),
+        Spark(ns) => Ok(blocks(ns)),
+        Fault(e) => Err(e),
+    }
+}
+
+// Where a kind of value sorts: numbers, then text, then booleans.
+pub fn rank(self: Value) -> Int {
+    match self {
+        Num(_) => 0,
+        Words(_) => 1,
+        Truth(_) => 2,
+        Spark(_) => 3,
+        Fault(_) => 4,
+        Empty => 5,
+    }
+}
+
+fn order[T: Ordered](a: T, b: T) -> Int {
+    if a < b { -1 } else if b < a { 1 } else { 0 }
+}
+
+// Spreadsheet order, ignoring case: below zero when this goes first. An empty
+// cell compares as the other side's zero.
+pub fn compare(self: Value, other: Value) -> Int {
+    match (self, other) {
+        // 0.1 + 0.2 equals 0.3 to someone reading a table.
+        (Num(a), Num(b)) => {
+            let most = if a.abs() > b.abs() { a.abs() } else { b.abs() }
+            if (a - b).abs() <= most * 1e-15 { 0 } else { order(a, b) }
+        },
+        (Words(a), Words(b)) => order(words.lower(a), words.lower(b)),
+        (Truth(a), Truth(b)) => order(a, b),
+        (Empty, Empty) => 0,
+        (Empty, Num(_)) => Num(0.0).compare(other),
+        (Empty, Words(_)) => Words("").compare(other),
+        (Empty, Truth(_)) => Truth(false).compare(other),
+        (_, Empty) => if self.rank() < 3 { -other.compare(self) } else { order(self.rank(), 5) },
+        _ => order(self.rank(), other.rank()),
+    }
+}
+
+// How a number is shown.
+pub enum Format {
+    Auto,
+    Number,
+    Currency,
+    Percent,
+    Date,
+    Text,
+}
+
+// What typed text means: `$1,200` is a number shown as currency, `12%` is 0.12
+// as a percentage.
+pub fn read(input: Str) -> (Value, Format) {
+    if input.is_empty() { return (Empty, Auto) }
+    let s = words.trim(input)
+    if s.is_empty() { return (Words(input), Auto) }
+    if input.starts_with("'") { return (Words(input.slice(1, input.len())), Auto) }
+    if s.len() == 4 && s.to_lower() == "true" { return (Truth(true), Auto) }
+    if s.len() == 5 && s.to_lower() == "false" { return (Truth(false), Auto) }
+    let mut rest = s
+    let mut minus = false
+    let mut dollars = false
+    if rest.starts_with("-") || rest.starts_with("+") {
+        minus = rest.starts_with("-")
+        rest = rest.slice(1, rest.len())
+    }
+    if rest.starts_with("$") {
+        dollars = true
+        rest = rest.slice(1, rest.len())
+        if rest.starts_with("-") && !minus {
+            minus = true
+            rest = rest.slice(1, rest.len())
+        }
+    }
+    let percent = !dollars && rest.ends_with("%")
+    let digits = if percent { words.trim_end(rest.slice(0, rest.len() - 1)) } else { rest }
+    if let Some(size) = read_number(digits) {
+        let signed = if minus { -size } else { size }
+        let format = if dollars { Currency } else if percent { Percent } else if digits.contains(",") { Number } else { Auto }
+        return (Num(if percent { signed / 100.0 } else { signed }), format)
+    }
+    match date.parse(s) {
+        Some(serial) => (Num(serial), Date),
+        None => (Words(input), Auto),
+    }
+}
+
+// The bytes of the plain decimal at `from`: `12`, `1.5`, `.5`, `2e3`.
+pub fn scan_number(b: Bytes, from: Int) -> Int {
+    let mut i = digits(b, from)
+    if (b.get(i) ?? 0) == 46 { i = digits(b, i + 1) }
+    if let Some(101 | 69) = b.get(i) {
+        let first = match b.get(i + 1) {
+            Some(43 | 45) => i + 2,
+            _ => i + 1,
+        }
+        let end = digits(b, first)
+        if end > first { i = end }
+    }
+    i - from
+}
+
+fn digits(b: Bytes, from: Int) -> Int {
+    let mut i = from
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
+    i
+}
+
+// A decimal that is all of `s`, too large ones included.
+pub fn read_decimal(s: Str) -> Option[Float] {
+    let b = s.to_bytes()
+    if b.is_empty() || scan_number(b, 0) != b.len() || digits(b, 0) == 0 && digits(b, 1) < 2 { return None }
+    let whole = if b[0] == 46 { "0" + s } else { s }
+    match whole.replace(".e", ".0e").replace(".E", ".0E") {
+        t if t.ends_with(".") => (t + "0").parse_float(),
+        t => t.parse_float(),
+    }
+}
+
+// A plain or comma-grouped decimal. `1,2` and `inf` are not numbers.
+fn read_number(s: Str) -> Option[Float] {
+    let first = s.to_bytes().get(0)?
+    if first != 46 && (first < 48 || first > 57) { return None }
+    let n = if s.contains(",") {
+        let groups = s.split(".")[0].split(",")
+        if groups[0].is_empty() || groups[0].len() > 3 || groups.skip(1).any(|g| g.len() != 3) { return None }
+        read_decimal(s.replace(",", ""))?
+    } else {
+        read_decimal(s)?
+    }
+    if maths.is_finite(n) { Some(n) } else { None }
+}
+
+// The power of ten that `n`, more than 0, starts at. Counted, since a
+// logarithm costs far more, but where the two could differ.
+fn exponent(n: Float) -> Int {
+    let mut e = 0
+    // the powers this meets are exact, or the nearest there is to them
+    let mut p = 1.0
+    if n >= 1.0 {
+        while e < 15 && n >= p * 10.0 {
+            p = p * 10.0
+            e = e + 1
+        }
+    } else {
+        let mut q = 1.0
+        while e > -8 && n < p {
+            q = q * 10.0
+            p = 1.0 / q
+            e = e - 1
+        }
+    }
+    let close = |x: Float| (n - x).abs() < x * 1e-12
+    if e == 15 || e == -8 || close(p) || close(p * 10.0) { maths.floor(maths.log10(n)).to_int() } else { e }
+}
+
+// The shortest reading of `n` in at most `digits` significant digits, hiding
+// binary rounding noise such as `0.30000000000000004`.
+pub fn general(n: Float, digits: Int) -> Str {
+    if n == 0.0 { return "0" }
+    let exp = exponent(n.abs())
+    if exp < -7 || exp >= 15 {
+        let (mantissa, e) = words.split_once("{n:.{digits.min(6) - 1}e}", "e") ?? ("{n}", "0")
+        return "{words.trim_zeros(mantissa)}E{(e.parse_int()) ?? 0}"
+    }
+    let s = words.trim_zeros(n.to_fixed((digits - 1 - exp).max(0).min(15)))
+    if s == "-0" { "0" } else { s }
+}
+
+fn has_size(s: Str) -> Bool { s.bytes().any(|b| b >= 49 && b <= 57) }
+
+// `n` with exactly `places` decimals and thousands separators. Halves round
+// away from zero, as spreadsheets do.
+pub fn grouped(n: Float, places: Int) -> Str {
+    let s = "{round_half_up(n, places).abs():,.{places}}" + words.repeat("0", places - 30)
+    if n < 0.0 && has_size(s) { "-" + s } else { s }
+}
+
+// Rounds halves away from zero at `places` decimals, treating `1.005` as the
+// decimal it was typed as rather than the binary fraction just below it.
+pub fn round_half_up(n: Float, places: Int) -> Float {
+    let scale = maths.powi(10.0, places.abs())
+    let scaled = if places >= 0 { n * scale } else { n / scale }
+    if !maths.is_finite(scaled) || scaled.abs() >= 1e15 { return n }
+    let size = if scaled.abs() > 1.0 { scaled.abs() } else { 1.0 }
+    let r = maths.round(scaled + maths.sign(scaled) * size * 1e-15 * 2.0)
+    if places >= 0 { r / scale } else { r * scale }
+}
+
+// How high each number is between the lowest, 0, and the highest, 1. Equal
+// numbers are halfway.
+pub fn heights(ns: List[Float]) -> List[Float] {
+    let lo = ns.min() ?? 0.0
+    let hi = ns.max() ?? 0.0
+    // Halved, since the distance between two numbers can be more than a
+    // number holds.
+    let span = hi / 2.0 - lo / 2.0
+    ns.map(|n| if span > 0.0 { (n / 2.0 - lo / 2.0) / span } else { 0.5 })
+}
+
+// A line of numbers where only text can go, such as a CSV file: `▁▃█`.
+fn blocks(ns: List[Float]) -> Str {
+    let bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    heights(ns).map(|h| bars[maths.round(h * 7.0).to_int()]).join("")
+}
+
+// The value as its cell shows it.
+pub fn display(v: Value, format: Format, decimals: Option[Int]) -> Str {
+    let n = match v {
+        Empty => { return "" },
+        Num(n) => n,
+        Words(s) => { return s },
+        Truth(b) => {
+            return if b { "TRUE" } else { "FALSE" }
+        },
+        Fault(e) => { return e.text() },
+        Spark(ns) => { return blocks(ns) },
+    }
+    match format {
+        Auto | Text => match decimals {
+            Some(d) => grouped(n, d).replace(",", ""),
+            None => general(n, 10),
+        },
+        // Typed `1,234.5` keeps its own decimals until the user picks a
+        // number of places.
+        Number => match decimals {
+            Some(d) => grouped(n, d),
+            None => {
+                let g = general(n, 12)
+                if g.contains("E") { g } else { grouped(n, (words.split_once(g, ".")?.1.len() ?? 0).min(6)) }
+            },
+        },
+        Currency => {
+            let s = grouped(n, decimals ?? 2)
+            if s.starts_with("-") { "-$" + s.slice(1, s.len()) } else { "$" + s }
+        },
+        Percent => match decimals {
+            Some(d) => "{grouped(n * 100.0, d)}%",
+            None => "{general(round_half_up(n * 100.0, 2), 12)}%",
+        },
+        Date => date.display(n) ?? general(n, 10),
+    }
+}

@@ -1,0 +1,70 @@
+// Runs sheets written as scripts and prints what each cell holds, so the same
+// scripts can be run through the Rust engine and the two outputs compared.
+use engine/date
+use engine/delimited
+use engine/parse
+use engine/refs
+use engine/sheet
+use engine/value
+
+fn unescape(s: Str) -> Str { s.replace("\\t", "\t").replace("\\n", "\n") }
+
+fn escape(s: Str) -> Str { s.replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r") }
+
+fn rect(a1: Str) -> refs.Rect { parse.references("=" + a1)[0].0.rect() }
+
+fn format(name: Str) -> value.Format {
+    match name {
+        "Number" => value.Number,
+        "Currency" => value.Currency,
+        "Percent" => value.Percent,
+        "Date" => value.Date,
+        "Text" => value.Text,
+        _ => value.Auto,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let now = date.serial(2026, 12, 21) + 0.5
+    let mut s = sheet.new()
+    let mut n = 0
+    for line in root.stdin.read_all().lines() {
+        let f = line.split("\t")
+        match f[0] {
+            "e" => s.enter(rect(f[1]).min, unescape(f[2])),
+            "fmt" => {
+                let k = format(f[2])
+                let places = f[3].parse_int()
+                s.restyle(rect(f[1]), |st| { st with format: k, decimals: places })
+            },
+            "header" => { s.header = f[1] == "1" },
+            "clear" => s.clear(rect(f[1])),
+            "splice" => s.splice(refs.Splice { cols: f[1] == "c", at: f[2].parse_int() ?? 0, count: f[3].parse_int() ?? 0 }),
+            "fill" => s.fill(rect(f[1]), rect(f[2])),
+            "sort" => {
+                let mut c = sheet.no_calc()
+                c.run(s, now)
+                let r = if f[1] == "at" { s.sort_region(rect(f[2]).min) } else { s.sort_within(rect(f[2])) }
+                out.print("region {r?.name() ?? "-"}")
+                if let Some(region) = r { s.sort(region, rect(f[2]).min.col, f[3] == "d", c.values) }
+            },
+            "csv" => {
+                let rows = delimited.read(unescape(f[1]), ",")
+                out.print("csv {escape(rows.map(|r| r.join("|")).join("/"))}")
+                out.print("w {escape(delimited.write(rows, ","))}")
+            },
+            _ => {
+                let mut c = sheet.no_calc()
+                c.run(s, now)
+                let (cols, rows) = s.used()
+                out.print("# {n} {s.cols} {s.rows} ({cols}, {rows})")
+                for (p, cell) in s.cells.entries() {
+                    out.print("{p.name()}\t{escape(cell.input)}\t{escape(c.display(s, p))}\t{c.values.get(p)?.format ?? value.Auto}")
+                }
+                n = n + 1
+                s = sheet.new()
+            },
+        }
+    }
+}

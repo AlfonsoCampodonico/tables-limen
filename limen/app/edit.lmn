@@ -1,0 +1,207 @@
+// Typing into a cell: the formula being written, pointing at cells to name
+// them, and completing function names.
+use app/grid
+use app/state
+use app/store
+use engine/catalog
+use engine/parse
+use engine/refs
+use engine/sheet
+use engine/words
+
+// Edits the active cell. `typed` replaces what it holds; None keeps it.
+pub fn begin(mut a: state.App, place: state.Place, typed: Option[Str]) {
+    let pos = a.sel().active
+    a.naming = None
+    let text = typed ?? a.sheet().input(pos)
+    a.choose(pos, pos)
+    a.editing = Some(state.Editing { pos, place, fresh: typed.is_some(), text, from: text.len(), to: text.len(), pointed: None, point: (pos, pos), pick: 0 })
+    a.reveal(pos)
+}
+
+// Keeps what was typed. Without an edit in progress, does nothing.
+pub fn commit(mut a: state.App) {
+    let Some(e) = a.editing else { return }
+    a.editing = None
+    let text = tidy(e.text)
+    if text != a.sheet().input(e.pos) { a.change(|mut s: sheet.Sheet| s.enter(e.pos, text)) }
+}
+
+// Takes the title field's text as the open table's name.
+pub fn rename(mut a: state.App) {
+    let title = a.title.trim()
+    if title != a.doc().title {
+        a.docs[a.open].title = title
+        a.touched_at(a.open)
+    }
+}
+
+// Leaves whatever is being edited, keeping it.
+pub fn settle(mut a: state.App) {
+    commit(mut a)
+    a.naming = None
+    rename(mut a)
+}
+
+// What the text field over the cell holds now.
+pub fn typed(mut a: state.App, text: Str, from: Int, to: Int) {
+    let Some(e) = a.editing else { return }
+    let pick = if text == e.text { e.pick } else { 0 }
+    a.editing = Some({ e with text: text, from: from.max(0).min(text.len()), to: to.max(0).min(text.len()), pick: pick })
+}
+
+// Puts `s` where the selection is.
+fn insert(e: state.Editing, s: Str) -> state.Editing {
+    let (lo, hi) = (e.from.min(e.to), e.from.max(e.to))
+    let to = lo + s.len()
+    { e with text: e.text.slice(0, lo) + s + e.text.slice(hi, e.text.len()), from: to, to: to }
+}
+
+// Whether pressing a cell now names it in the formula rather than choosing it.
+pub fn can_point(a: state.App) -> Bool {
+    let Some(e) = a.editing else { return false }
+    if !e.text.starts_with("=") || e.to == 0 { return false }
+    if let Some((start, s)) = e.pointed && e.to == start + s.len() && e.text.slice(0, e.to).ends_with(s) { return true }
+    let before = words.trim_end(e.text.slice(0, e.to))
+    let after = e.text.slice(e.to, e.text.len()).chars().first() ?? " "
+    before != "" && "=+-*/^&(,;<>:".contains(before.slice(before.len() - 1, before.len())) && !(is_word(after) || after == "$" || after.len() > 1)
+}
+
+// Writes the cells from `from` to `to` at the caret, over the ones last
+// pointed at.
+pub fn point_at(mut a: state.App, from: refs.Pos, to: refs.Pos) {
+    let Some(e) = a.editing else { return }
+    let caret = e.to
+    let start = if let Some((start, s)) = e.pointed && caret == start + s.len() { start } else { caret }
+    let text = refs.rect(from, to).name()
+    a.editing = Some({ insert({ e with from: start }, text) with pointed: Some((start, text)), point: (from, to) })
+}
+
+fn is_word(c: Str) -> Bool { c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "." }
+
+fn word_before(text: Str) -> Str {
+    let mut i = text.len()
+    while i > 0 && is_word(text.slice(i - 1, i)) { i = i - 1 }
+    text.slice(i, text.len())
+}
+
+// Function names starting with the word at the caret.
+pub fn completions(a: state.App) -> List[catalog.Function] {
+    let Some(e) = a.editing else { return [] }
+    if !e.text.starts_with("=") { return [] }
+    let word = word_before(e.text.slice(0, e.to)).to_upper()
+    if word == "" || word.slice(0, 1) < "A" || e.text.slice(e.to, e.text.len()).starts_with("(") { return [] }
+    let common = catalog.common()
+    let place = |f: catalog.Function| {
+        for (i, name) in common.with_index() {
+            if name == f.name { return i }
+        }
+        common.len()
+    }
+    catalog.all().filter(|f| f.name.starts_with(word)).sort_by(place).take(7)
+}
+
+// The function whose arguments the caret is among.
+pub fn signature(a: state.App) -> Option[catalog.Function] {
+    let e = a.editing?
+    if !e.text.starts_with("=") || e.to == 0 { return None }
+    let mut open: List[Option[Str]] = []
+    let mut last: Option[Str] = None
+    for t in parse.tokenize(e.text.slice(1, e.to)).0 {
+        let mut name: Option[Str] = None
+        match t.tok {
+            parse.Open => open.push(last),
+            parse.Close => {
+                let _ = open.pop()
+            },
+            parse.TName(n) => { name = Some(n) },
+            _ => {},
+        }
+        last = name
+    }
+    for name in open.reverse() {
+        if let Some(n) = name { return catalog.find(n) }
+    }
+    None
+}
+
+pub fn complete(mut a: state.App, f: catalog.Function) {
+    let Some(e) = a.editing else { return }
+    let start = e.to - word_before(e.text.slice(0, e.to)).len()
+    a.editing = Some({ insert({ e with from: start }, f.name + "(") with pick: 0 })
+}
+
+// F4 steps the reference at the caret through `A1`, `$A$1`, `A$1`, `$A1`.
+pub fn cycle_absolute(mut a: state.App) {
+    let Some(e) = a.editing else { return }
+    let Some((r, start, end)) = parse.references(e.text).find(|r| r.1 <= e.to && e.to <= r.2) else { return }
+    let (col, row) = match (r.start.col?.abs ?? false, r.start.row?.abs ?? false) {
+        (false, false) => (true, true),
+        (true, true) => (false, true),
+        (false, true) => (true, false),
+        (true, false) => (false, false),
+    }
+    let fixed = |c: refs.Corner| refs.Corner {
+        col: c.col.map(|x| refs.Axis { at: x.at, abs: col }),
+        row: c.row.map(|x| refs.Axis { at: x.at, abs: row }),
+    }
+    let next = refs.Reference { start: fixed(r.start), end: r.end.map(fixed) }
+    a.editing = Some(insert({ e with from: start, to: end }, next.name()))
+}
+
+// Capitalizes a formula's names and references, and closes parentheses left
+// open at its end.
+pub fn tidy(input: Str) -> Str {
+    if !input.starts_with("=") { return input }
+    let body = input.slice(1, input.len())
+    if body.trim() == "" { return input }
+    let (tokens, complete) = parse.tokenize(body)
+    if !complete { return input }
+    let mut out = ["="]
+    let mut last = 0
+    let mut open = 0
+    for t in tokens {
+        out.push(body.slice(last, t.start))
+        last = t.end
+        out.push(match t.tok {
+            parse.TRef(r) => r.name(),
+            parse.TName(n) => n,
+            _ => body.slice(t.start, t.end),
+        })
+        match t.tok {
+            parse.Open => { open = open + 1 },
+            parse.Close => { open = (open - 1).max(0) },
+            _ => {},
+        }
+    }
+    out.push(body.slice(last, body.len()))
+    for _ in 0..<open { out.push(")") }
+    out.join("")
+}
+
+test "finished formulas are tidied" {
+    assert_eq(tidy("=sum(a1:b2"), "=SUM(A1:B2)")
+    assert_eq(tidy("=if(a1>1, \"yes (ok\", round(b$2"), "=IF(A1>1, \"yes (ok\", ROUND(B$2))")
+    assert_eq(tidy("=\"open"), "=\"open")
+    assert_eq(tidy("sum(a1"), "sum(a1")
+}
+
+test "a formula is written by typing, completing and pointing" {
+    let mut a = state.launch(None, 1_000_000, 0)
+    a.choose(refs.pos(8, 0), refs.pos(8, 0))
+    begin(mut a, state.InCell, Some("="))
+    typed(mut a, "=su", 3, 3)
+    assert_eq(completions(a).map(|f| f.name).take(2), ["SUM", "SUMIF"])
+    complete(mut a, completions(a)[0])
+    assert_eq(a.editing?.text, Some("=SUM("))
+    assert_eq(signature(a)?.name, Some("SUM"))
+    assert(can_point(a))
+    point_at(mut a, refs.pos(1, 1), refs.pos(1, 1))
+    point_at(mut a, refs.pos(1, 1), refs.pos(1, 3))
+    assert_eq(a.editing?.text, Some("=SUM(B2:B4"))
+    cycle_absolute(mut a)
+    assert_eq(a.editing?.text, Some("=SUM($B$2:$B$4"))
+    commit(mut a)
+    assert_eq(a.sheet().input(refs.pos(8, 0)), "=SUM($B$2:$B$4)")
+    assert_eq(a.calc.display(a.sheet(), refs.pos(8, 0)), "$3,350.00")
+}

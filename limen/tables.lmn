@@ -1,0 +1,176 @@
+// Tables, a small spreadsheet. Its tables are the files of the folder it is
+// granted.
+//
+//   tables          opens the window
+//   tables mcp      is a Model Context Protocol server, for local agents
+use app/agent
+use app/edit
+use app/mcp
+use app/state
+use app/store
+use app/window
+use json
+use time
+use ui
+
+fn version() -> Str { "0.1.0" }
+
+// How far the local time is ahead of UTC, in milliseconds.
+fn ahead(clock: Clock) -> Int {
+    match time.local_zone(clock) {
+        Ok(zone) => time.offset_in(clock.now_ms(), zone) / 1min * 60_000,
+        Err(_) => 0,
+    }
+}
+
+fn now(clock: Clock) -> Int { clock.now_ms() / 1ms }
+
+// What is still to be written.
+struct Unwritten {
+    docs: Map[Str, store.Doc],
+    deleted: Option[List[(Str, Int)]],
+    purged: List[Str],
+}
+
+fn nothing() -> Unwritten { Unwritten { docs: map(), deleted: None, purged: [] } }
+
+// Takes what the app wants written off it.
+fn taken(mut a: state.App) -> Unwritten {
+    let mut u = nothing()
+    for id in a.unsaved {
+        if let Some(i) = a.index_of(id) { u.docs[id] = a.docs[i] }
+    }
+    a.unsaved = []
+    if a.deleted_changed {
+        u.deleted = Some(a.deleted.map(|d| (d.doc.id, d.at)))
+        a.deleted_changed = false
+    }
+    u.purged = a.purged
+    a.purged = []
+    u
+}
+
+fn add(mut u: Unwritten, more: Unwritten) {
+    for (id, d) in more.docs.entries() { u.docs[id] = d }
+    if more.deleted.is_some() { u.deleted = more.deleted }
+    u.purged = u.purged + more.purged
+}
+
+fn is_nothing(u: Unwritten) -> Bool { u.docs.is_empty() && u.deleted.is_none() && u.purged.is_empty() }
+
+fn write(fs: Fs, u: Unwritten) -> Result[(), IoError] {
+    for (_, d) in u.docs.entries() { store.save(fs, d)? }
+    if let Some(list) = u.deleted { store.save_deleted(fs, list)? }
+    for id in u.purged { store.remove(fs, id)? }
+    Ok(())
+}
+
+// Writes what comes a moment after the first of it, several edits at once,
+// until the app is done. What can't be written is tried again with the next.
+fn keep(fs: Fs, clock: Clock, changes: Chan[Unwritten], failed: fn(Str) -> ()) -> Result[(), IoError] {
+    let mut u = nothing()
+    while let Some(first) = changes.recv() {
+        add(mut u, first)
+        let mut more = true
+        let end = clock.now_ms() + 400ms
+        while more {
+            select {
+                next = changes.recv() => match next {
+                    Some(n) => add(mut u, n),
+                    None => { more = false },
+                },
+                clock.after((end - clock.now_ms()).max(0ms)) => { more = false },
+            }
+        }
+        match write(fs, u) {
+            Ok(_) => { u = nothing() },
+            Err(e) => failed("Not saved: {e}"),
+        }
+    }
+    write(fs, u)
+}
+
+// Does a task that waits for the person or the clipboard, and says what came
+// of it.
+fn perform(desk: Ui, t: state.Task) -> Result[Option[window.Msg], IoError] {
+    match t {
+        state.Copy(text) => {
+            ui.copy(desk, text)?
+            Ok(None)
+        },
+        state.Paste => Ok((ui.paste(desk)?).map(|text| window.Pasted(text))),
+        state.Import => {
+            let Some(f) = ui.open_file(desk, "Import CSV", ["csv", "tsv", "txt"])? else { return Ok(None) }
+            defer f.close()
+            Ok(Some(window.Picked(f.name(), f.read()?)))
+        },
+        state.Export(name, csv) => {
+            let Some(f) = ui.save_file(desk, "Export CSV", name)? else { return Ok(None) }
+            defer f.close()
+            f.write(csv)?
+            Ok(None)
+        },
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let (fs, clock) = (root.fs, root.clock)
+    if root.args().first() == Some("mcp") {
+        mcp.serve(root.stdin, root.stdout, version(), |tool, args| mcp.forward(root.net, fs, clock, ahead(clock), tool, args))
+        return Ok(())
+    }
+    let mut first = state.launch(store.load(fs, now(clock))?, now(clock), ahead(clock))
+    let changes: Chan[Unwritten] = channel(64)
+    changes.send(taken(mut first))
+    let inbox: Chan[window.Msg] = channel(16)
+    let tasks: Chan[state.Task] = channel(16)
+    let closed: Chan[()] = channel(0)
+    let kept: Shared[Result[(), IoError]] = shared(Ok(()))
+    let end: Shared[Result[(), IoError]] = shared(Ok(()))
+    group all {
+        all.go(|| kept.set(keep(fs, clock, changes, |why| inbox.send(window.Trouble(why)))))
+        let _ = group g until closed.recv() {
+            g.go(|| {
+                while let Some(t) = tasks.recv() {
+                    match perform(root.ui, t) {
+                        Ok(Some(m)) => inbox.send(m),
+                        Ok(None) => {},
+                        Err(e) => inbox.send(window.Trouble("{e}")),
+                    }
+                }
+            })
+            g.go(|| {
+                let ask = |tool: Str, args: json.Value| {
+                    let answer: Chan[agent.Reply] = channel(1)
+                    inbox.send(window.Call(tool, args, |r| answer.send(r)))
+                    select {
+                        r = answer.recv() => r ?? Err("Tables closed before it answered."),
+                        clock.after(mcp.answer_ms()) => Err("Tables is busy, perhaps with a dialog open."),
+                    }
+                }
+                if let Err(e) = mcp.take(root.listen, fs, root.rand, clock, ask) { inbox.send(window.Trouble("Agents can’t reach Tables: {e}")) }
+            })
+            let step = |mut a: state.App, m: window.Msg| {
+                a.now = now(clock)
+                window.step(mut a, m)
+                for t in a.tasks { tasks.send(t) }
+                a.tasks = []
+                let u = taken(mut a)
+                if !is_nothing(u) { changes.send(u) }
+            }
+            match ui.run(root.ui, "Tables", first, inbox, window.view, step) {
+                Ok(last) => {
+                    let mut last = last
+                    // what was being typed counts
+                    edit.settle(mut last)
+                    changes.send(taken(mut last))
+                },
+                Err(e) => end.set(Err(e)),
+            }
+            closed.close()
+        }
+        changes.close()
+    }
+    end.get()?
+    kept.get()
+}

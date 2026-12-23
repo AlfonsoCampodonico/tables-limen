@@ -1,0 +1,190 @@
+// Where cells are in the grid's view. Everything is in points, from the
+// grid's top left corner.
+use engine/refs
+use engine/sheet
+
+pub fn row_h() -> Float { 26.0 }
+
+// The strip of column letters.
+pub fn head_h() -> Float { 24.0 }
+
+// The strip of row numbers.
+pub fn gutter() -> Float { 44.0 }
+
+pub fn most(a: Float, b: Float) -> Float {
+    if a > b { a } else { b }
+}
+
+pub fn least(a: Float, b: Float) -> Float {
+    if a < b { a } else { b }
+}
+
+// The part of the sheet in sight: how far it is scrolled, and the grid's size.
+pub struct View {
+    pub x: Float,
+    pub y: Float,
+    pub width: Float,
+    pub height: Float,
+}
+
+pub fn col_x(s: sheet.Sheet, col: Int) -> Float { (0..<col).fold(0.0, |x, c| x + s.width(c)) }
+
+pub fn col_at(s: sheet.Sheet, x: Float) -> Int {
+    let mut edge = 0.0
+    for c in 0..<s.cols {
+        edge = edge + s.width(c)
+        if x < edge { return c }
+    }
+    s.cols - 1
+}
+
+// The first row that scrolls. A header row is drawn with the column letters.
+pub fn first_row(s: sheet.Sheet) -> Int {
+    if s.header { 1 } else { 0 }
+}
+
+pub fn strip_height(s: sheet.Sheet) -> Float { head_h() + first_row(s).to_float() * row_h() }
+
+pub fn row_at(s: sheet.Sheet, y: Float) -> Int {
+    if y < 0.0 { return first_row(s).min(s.rows - 1) }
+    ((y / row_h()).to_int() + first_row(s)).min(s.rows - 1)
+}
+
+// One past the last column and row in sight, and the first ones.
+pub struct Band {
+    pub cols: (Int, Int),
+    pub rows: (Int, Int),
+}
+
+pub fn visible(s: sheet.Sheet, v: View) -> Band {
+    let right = v.x + most(v.width - gutter(), 0.0)
+    let bottom = v.y + most(v.height - strip_height(s), 0.0)
+    Band { cols: (col_at(s, v.x), col_at(s, right) + 1), rows: (row_at(s, v.y), row_at(s, bottom) + 1) }
+}
+
+// The view scrolled by so much, within the sheet.
+pub fn scrolled(s: sheet.Sheet, v: View, dx: Float, dy: Float) -> View {
+    let wide = col_x(s, s.cols) + gutter()
+    let tall = strip_height(s) + (s.rows - first_row(s)).to_float() * row_h()
+    { v with x: most(least(v.x + dx, wide - v.width), 0.0), y: most(least(v.y + dy, tall - v.height), 0.0) }
+}
+
+pub fn step(s: sheet.Sheet, p: refs.Pos, by: (Int, Int)) -> refs.Pos {
+    refs.pos((p.col + by.0).max(0).min(s.cols - 1), (p.row + by.1).max(0).min(s.rows - 1))
+}
+
+fn nudge(at: Float, lo: Float, hi: Float, room: Float) -> Float {
+    if lo < at || hi - lo > room {
+        lo
+    } else if hi > at + room {
+        hi - room
+    } else {
+        at
+    }
+}
+
+// The view scrolled just far enough to show a cell, with room past it for
+// the fill handle, which hangs over its corner.
+pub fn reveal(s: sheet.Sheet, v: View, p: refs.Pos) -> View {
+    let hang = |at: Int, n: Int| if at + 1 < n { 6.0 } else { 0.0 }
+    let x0 = col_x(s, p.col)
+    let x = nudge(v.x, x0, x0 + s.width(p.col) + hang(p.col, s.cols), v.width - gutter())
+    let r = p.row - first_row(s)
+    let y = if r < 0 {
+        v.y
+    } else {
+        nudge(v.y, r.to_float() * row_h(), (r + 1).to_float() * row_h() + hang(p.row, s.rows), v.height - strip_height(s))
+    }
+    { v with x: x, y: y }
+}
+
+// Where in the grid a press began, which decides what dragging does.
+pub enum Zone {
+    Body,
+    // The header row under the column letters.
+    Header,
+    Letters,
+    Gutter,
+    Corner,
+}
+
+pub fn zone(s: sheet.Sheet, x: Float, y: Float) -> Zone {
+    if y < strip_height(s) {
+        if x < gutter() {
+            Corner
+        } else if y < head_h() {
+            Letters
+        } else {
+            Header
+        }
+    } else if x < gutter() {
+        Gutter
+    } else {
+        Body
+    }
+}
+
+// The cell under a point.
+pub fn cell_at(s: sheet.Sheet, v: View, x: Float, y: Float, from: Zone) -> refs.Pos {
+    let top = strip_height(s)
+    let row = if s.header && y < top && (from == Header || from == Letters || v.y == 0.0) { 0 } else { row_at(s, y - top + v.y) }
+    refs.pos(col_at(s, x - gutter() + v.x), row)
+}
+
+// A cell's left and top.
+pub fn corner(s: sheet.Sheet, v: View, p: refs.Pos) -> (Float, Float) {
+    let y = if p.row < first_row(s) { head_h() } else { strip_height(s) + (p.row - first_row(s)).to_float() * row_h() - v.y }
+    (gutter() + col_x(s, p.col) - v.x, y)
+}
+
+// The column whose right edge is under a point in the letters.
+pub fn edge_at(s: sheet.Sheet, v: View, x: Float) -> Option[Int] {
+    let at = x - gutter() + v.x
+    let mut edge = 0.0
+    for c in 0..<s.cols {
+        edge = edge + s.width(c)
+        if at >= edge - 5.0 && at < edge + 4.0 { return Some(c) }
+        if edge > at + 5.0 { return None }
+    }
+    None
+}
+
+// Roughly how wide a line of text is at 13 points in the system's font:
+// enough to tell whether it fits its cell.
+pub fn text_width(s: Str, bold: Bool) -> Float {
+    let mut em = 0.0
+    for c in s.chars() {
+        em = em + match c {
+            "i" | "j" | "l" | "." | "," | ":" | ";" | "'" | "|" | "!" => 0.29,
+            " " | "f" | "t" | "r" | "I" | "(" | ")" | "-" | "/" => 0.38,
+            "m" | "w" | "M" | "W" | "%" => 0.92,
+            "$" | "#" | "+" | "=" => 0.64,
+            _ => if c >= "0" && c <= "9" {
+                0.64
+            } else if c >= "A" && c <= "Z" {
+                0.70
+            } else if c.len() == 1 {
+                0.59
+            } else {
+                1.0
+            },
+        }
+    }
+    em * 13.0 * if bold { 1.04 } else { 1.0 }
+}
+
+test "a view shows and finds the cells it says" {
+    let mut s = sheet.new()
+    s.header = true
+    let v = View { x: 0.0, y: 0.0, width: 500.0, height: 300.0 }
+    let p = refs.pos(9, 40)
+    let to = reveal(s, v, p)
+    assert(to.x > 0.0 && to.y > 0.0)
+    let (x, y) = corner(s, to, p)
+    assert_eq(cell_at(s, to, x + 1.0, y + 1.0, Body), p)
+    assert_eq(cell_at(s, to, 60.0, 30.0, Header).row, 0)
+    assert_eq(zone(s, 10.0, 10.0), Corner)
+    assert_eq(edge_at(s, v, gutter() + 104.0), Some(0))
+    assert_eq(edge_at(s, v, gutter() + 60.0), None)
+    assert_eq(scrolled(s, v, -5.0, 1e9).x, 0.0)
+}

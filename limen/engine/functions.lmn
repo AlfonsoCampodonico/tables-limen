@@ -1,0 +1,821 @@
+// The spreadsheet functions.
+use date
+use eval
+use maths
+use parse
+use refs
+use run
+use value
+use words
+
+// Most text one formula may build, so `REPT` can't exhaust memory.
+fn max_text() -> Int { 32_768 }
+
+fn has(args: List[parse.Expr], i: Int) -> Bool {
+    match args.get(i) {
+        None | Some(Missing) => false,
+        _ => true,
+    }
+}
+
+// The scalar argument, errors included.
+fn raw(mut env: run.Run, args: List[parse.Expr], i: Int) -> value.Res[value.Value] {
+    match args.get(i) {
+        Some(e) => Ok(eval.eval(mut env, e)),
+        None => Err(value.WrongType),
+    }
+}
+
+fn val(mut env: run.Run, args: List[parse.Expr], i: Int) -> value.Res[value.Value] {
+    match raw(mut env, args, i)? {
+        Fault(e) => Err(e),
+        v => Ok(v),
+    }
+}
+
+fn num(mut env: run.Run, args: List[parse.Expr], i: Int) -> value.Res[Float] { (raw(mut env, args, i)?).as_num() }
+
+fn num_or(mut env: run.Run, args: List[parse.Expr], i: Int, other: Float) -> value.Res[Float] {
+    if has(args, i) { num(mut env, args, i) } else { Ok(other) }
+}
+
+// A whole number that fits a count or a position.
+fn int(mut env: run.Run, args: List[parse.Expr], i: Int) -> value.Res[Int] {
+    let n = maths.floor(num(mut env, args, i)?)
+    if n.abs() < 1e9 { Ok(n.to_int()) } else { Err(value.NotNum) }
+}
+
+fn text(mut env: run.Run, args: List[parse.Expr], i: Int) -> value.Res[Str] { (raw(mut env, args, i)?).as_text() }
+
+fn range(mut env: run.Run, args: List[parse.Expr], i: Int) -> value.Res[refs.Rect] {
+    match args.get(i) {
+        Some(ERef(r)) => Ok(r.rect()),
+        Some(e) => match eval.arg(mut env, e) {
+            One(Fault(kind)) => Err(kind),
+            _ => Err(value.WrongType),
+        },
+        None => Err(value.WrongType),
+    }
+}
+
+// The numbers in some arguments. Text and booleans inside ranges are skipped;
+// ones written as arguments are converted.
+fn nums(mut env: run.Run, args: List[parse.Expr]) -> value.Res[List[Float]] {
+    let mut out: List[Float] = []
+    for e in args {
+        match eval.arg(mut env, e) {
+            Nothing => out.push(0.0),
+            One(v) => out.push(v.as_num()?),
+            Many(r) => {
+                for c in r.min.col..<(r.max.col + 1).min(env.values.cols.len()) {
+                    let column = env.values.cols[c]
+                    let mut i = column.from_row(r.min.row)
+                    while i < column.rows.len() && column.rows[i] <= r.max.row {
+                        match column.vals[i].value {
+                            Num(n) => out.push(n),
+                            Fault(kind) => { return Err(kind) },
+                            _ => {},
+                        }
+                        i = i + 1
+                    }
+                }
+            },
+        }
+    }
+    Ok(out)
+}
+
+// Every value of some arguments, row by row, skipping empty cells.
+fn values(mut env: run.Run, args: List[parse.Expr]) -> List[value.Value] {
+    let mut out: List[value.Value] = []
+    for e in args {
+        match eval.arg(mut env, e) {
+            Nothing => out.push(value.Empty),
+            One(v) => out.push(v),
+            Many(r) => {
+                let cells = env.filled(r)
+                out = out + if r.cols() == 1 { cells } else { cells.sort_by(|c| (c.0.row, c.0.col)) }.map(|c| c.1)
+            },
+        }
+    }
+    out
+}
+
+fn bools(mut env: run.Run, args: List[parse.Expr]) -> value.Res[List[Bool]] {
+    let mut out: List[Bool] = []
+    for v in values(mut env, args) {
+        if let Words(_) = v { continue }
+        out.push(v.as_bool()?)
+    }
+    if out.is_empty() { Err(value.WrongType) } else { Ok(out) }
+}
+
+// The offsets matching every `range, criterion` pair of arguments.
+fn matching(mut env: run.Run, args: List[parse.Expr]) -> value.Res[List[(Int, Int)]] {
+    if args.is_empty() || args.len() % 2 != 0 { return Err(value.WrongType) }
+    let mut pairs: List[(refs.Rect, Criterion)] = []
+    let mut i = 0
+    while i < args.len() {
+        let r = range(mut env, args, i)?
+        pairs.push((r, criterion(val(mut env, args, i + 1)?)))
+        i = i + 2
+    }
+    let shape = pairs[0].0
+    if pairs.any(|p| !p.0.same_shape(shape)) { return Err(value.WrongType) }
+    // Start from a criterion only filled cells can meet when there is one.
+    let mut lead: Option[(refs.Rect, Criterion)] = None
+    let mut rest: List[(refs.Rect, Criterion)] = []
+    for p in pairs {
+        if lead.is_none() && !p.1.matches(value.Empty) { lead = Some(p) } else { rest.push(p) }
+    }
+    let mut hits: List[(Int, Int)] = []
+    if let Some((r, c)) = lead {
+        for (p, v) in env.filled(r) {
+            if c.matches(v) { hits.push((p.col - r.min.col, p.row - r.min.row)) }
+        }
+    } else if let Some(r) = env.clip(shape) {
+        hits = r.positions().map(|p| (p.col - shape.min.col, p.row - shape.min.row))
+    }
+    for (r, c) in rest {
+        let cells = env.values
+        hits = hits.filter(|o| c.matches(cells.get(refs.pos(r.min.col + o.0, r.min.row + o.1))?.value ?? value.Empty))
+    }
+    Ok(hits)
+}
+
+// The numbers in `target` at some offsets.
+fn nums_at(env: run.Run, target: refs.Rect, hits: List[(Int, Int)]) -> value.Res[List[Float]] {
+    let mut out: List[Float] = []
+    for (c, r) in hits {
+        match env.get(refs.pos(target.min.col + c, target.min.row + r)) {
+            Num(n) => out.push(n),
+            Fault(e) => { return Err(e) },
+            _ => {},
+        }
+    }
+    Ok(out)
+}
+
+// The numbers of the first argument's range where the rest match.
+fn matched(mut env: run.Run, args: List[parse.Expr]) -> value.Res[List[Float]] {
+    let target = range(mut env, args, 0)?
+    let hits = matching(mut env, args.skip(1))?
+    nums_at(env, target, hits)
+}
+
+// The index of a value along a one-dimensional range. `approx` finds the last
+// value not greater than it, in ascending data.
+fn position(env: run.Run, want: value.Value, r: refs.Rect, approx: Bool) -> value.Res[Int] {
+    let vertical = r.cols() == 1
+    if !vertical && r.rows() != 1 { return Err(value.NA) }
+    let same = equals(want)
+    let kind = want.rank()
+    let mut found: Option[Int] = None
+    search: for c in r.min.col..<(r.max.col + 1).min(env.values.cols.len()) {
+        let column = env.values.cols[c]
+        let mut i = column.from_row(r.min.row)
+        while i < column.rows.len() && column.rows[i] <= r.max.row {
+            let v = column.vals[i].value
+            let at = if vertical { column.rows[i] - r.min.row } else { c - r.min.col }
+            i = i + 1
+            if v.rank() != kind || v.is_empty() { continue }
+            if approx {
+                if v.compare(want) > 0 { break search }
+                found = Some(at)
+            } else if same.matches(v) {
+                return Ok(at)
+            }
+        }
+    }
+    match found {
+        Some(at) => Ok(at),
+        None => Err(value.NA),
+    }
+}
+
+// A `COUNTIF`-style test: `">=10"`, `"<>done"`, `"a*"`, or a plain value to
+// equal.
+struct Criterion {
+    op: parse.Op,
+    want: value.Value,
+    pattern: Option[List[Str]],
+}
+
+fn criterion(v: value.Value) -> Criterion {
+    let Words(s) = v else { return equals(v) }
+    for (sign, op) in [("<>", parse.Ne), ("<=", parse.Le), (">=", parse.Ge), ("<", parse.Lt), (">", parse.Gt), ("=", parse.Eq)] {
+        if s.starts_with(sign) { return { equals(value.read(s.slice(sign.len(), s.len())).0) with op: op } }
+    }
+    equals(value.read(s).0)
+}
+
+fn equals(want: value.Value) -> Criterion {
+    let pattern = match want {
+        Words(s) if s.contains("*") || s.contains("?") => Some(words.lower(s).chars()),
+        _ => None,
+    }
+    Criterion { op: parse.Eq, want, pattern }
+}
+
+fn matches(self: Criterion, v: value.Value) -> Bool {
+    let alike = v.rank() == self.want.rank()
+    match self.op {
+        Lt => alike && v.compare(self.want) < 0,
+        Le => alike && v.compare(self.want) <= 0,
+        Gt => alike && v.compare(self.want) > 0,
+        Ge => alike && v.compare(self.want) >= 0,
+        Ne => !self.is(v),
+        _ => self.is(v),
+    }
+}
+
+fn is(self: Criterion, v: value.Value) -> Bool {
+    match (self.pattern, v) {
+        (Some(p), Words(s)) => wildcard(p, words.lower(s).chars()),
+        (Some(_), _) => false,
+        (None, Empty) => self.want == value.Empty || self.want == value.Words(""),
+        (None, _) => v.rank() == self.want.rank() && v.compare(self.want) == 0,
+    }
+}
+
+// `*` matches any run and `?` any one character.
+fn wildcard(p: List[Str], s: List[Str]) -> Bool {
+    let mut i = 0
+    let mut j = 0
+    let mut star: Option[(Int, Int)] = None
+    while j < s.len() {
+        if i < p.len() && p[i] == "*" {
+            star = Some((i, j))
+            i = i + 1
+        } else if i < p.len() && (p[i] == "?" || p[i] == s[j]) {
+            i = i + 1
+            j = j + 1
+        } else if let Some((si, sj)) = star {
+            i = si + 1
+            j = sj + 1
+            star = Some((si, sj + 1))
+        } else {
+            return false
+        }
+    }
+    p.skip(i).all(|c| c == "*")
+}
+
+fn total(ns: List[Float]) -> Float { ns.fold(0.0, |a, b| a + b) }
+
+fn mean(ns: List[Float]) -> value.Res[Float] {
+    if ns.is_empty() { Err(value.Div0) } else { Ok(total(ns) / ns.len().to_float()) }
+}
+
+fn variance(ns: List[Float]) -> value.Res[Float] {
+    if ns.len() < 2 { return Err(value.Div0) }
+    let m = mean(ns)?
+    Ok(ns.fold(0.0, |sum, n| sum + (n - m) * (n - m)) / (ns.len() - 1).to_float())
+}
+
+// Few enough numbers to draw in a cell, keeping the highs and lows of long
+// runs.
+fn thin(ns: List[Float]) -> List[Float] {
+    let parts = 100
+    if ns.len() <= 2 * parts { return ns }
+    let mut out: List[Float] = []
+    for part in ns.chunks((ns.len() + parts - 1) / parts) {
+        let mut lo = 0
+        let mut hi = 0
+        for (i, n) in part.with_index() {
+            if n < part[lo] { lo = i }
+            if n >= part[hi] { hi = i }
+        }
+        out.push(part[lo.min(hi)])
+        out.push(part[lo.max(hi)])
+    }
+    out.push(ns[ns.len() - 1])
+    out
+}
+
+// Clears binary noise before a floor or ceiling, so `FLOOR(0.3, 0.1)` is 0.3.
+fn steps(n: Float, step: Float) -> Float {
+    let q = n / step
+    if (q - maths.round(q)).abs() < 1e-9 { maths.round(q) } else { q }
+}
+
+fn clamp(places: Float) -> Int { places.to_int().max(-300).min(300) }
+
+// Rounds in one direction at `places` decimals.
+fn round_toward(n: Float, places: Float, away: Bool) -> Float {
+    let scale = maths.powi(10.0, clamp(places))
+    let q = steps(n.abs() * scale, 1.0)
+    maths.sign(n) * (if away { maths.ceil(q) } else { maths.floor(q) }) / scale
+}
+
+fn civil(serial: Float) -> value.Res[(Int, Int, Int)] {
+    match date.civil(serial) {
+        Some(d) => Ok(d),
+        None => Err(value.NotNum),
+    }
+}
+
+// The same day `months` later, or the month's last day when it is shorter.
+fn add_months(serial: Float, months: Int) -> value.Res[Float] {
+    let (y0, m0, d) = civil(serial)?
+    let all = y0 * 12 + m0 - 1 + months
+    let y = date.floor_div(all, 12)
+    let m = date.floor_mod(all, 12) + 1
+    Ok(date.serial(y, m, d.min(date.days_in_month(y, m))))
+}
+
+fn check_len(n: Int) -> value.Res[()] {
+    if n > max_text() { Err(value.WrongType) } else { Ok(()) }
+}
+
+fn is(n: Float) -> value.Res[value.Value] { Ok(value.num(n)) }
+
+fn count(n: Int) -> value.Res[value.Value] { Ok(value.Num(n.to_float())) }
+
+fn truth(b: Bool) -> value.Res[value.Value] { Ok(value.Truth(b)) }
+
+fn written(s: Str) -> value.Res[value.Value] {
+    check_len(s.len())?
+    Ok(value.Words(s))
+}
+
+// A formula that lands on an empty cell reads 0, as `=A1` does.
+fn zero_if_empty(v: value.Value) -> value.Res[value.Value] {
+    Ok(if v.is_empty() { value.Num(0.0) } else { v })
+}
+
+fn random(mut env: run.Run) -> Float {
+    let mut x = env.seed | 1
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    env.seed = x
+    (x >> 11).to_float() / 9007199254740992.0
+}
+
+pub fn call(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    match name {
+        "SUM" | "PRODUCT" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "COUNTBLANK" | "MEDIAN" | "MODE" | "SPARK" | "VAR" | "STDEV" | "LARGE" | "SMALL" | "RANK" | "SUMPRODUCT" => totals(mut env, name, args),
+        "COUNTIF" | "COUNTIFS" | "SUMIF" | "AVERAGEIF" | "SUMIFS" | "AVERAGEIFS" | "MINIFS" | "MAXIFS" => conditional(mut env, name, args),
+        "IF" | "IFS" | "SWITCH" | "AND" | "OR" | "NOT" | "IFERROR" | "IFNA" | "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" => logic(mut env, name, args),
+        "VLOOKUP" | "HLOOKUP" | "XLOOKUP" | "MATCH" | "INDEX" | "CHOOSE" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS" => lookup(mut env, name, args),
+        "TODAY" | "NOW" | "DATE" | "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "WEEKDAY" | "DAYS" | "EDATE" | "EOMONTH" | "NETWORKDAYS" => dates(mut env, name, args),
+        "PMT" | "FV" | "PV" | "NPV" => money(mut env, name, args),
+        "CONCAT" | "CONCATENATE" | "TEXTJOIN" | "LEFT" | "RIGHT" | "MID" | "LEN" | "UPPER" | "LOWER" | "PROPER" | "TRIM" | "SUBSTITUTE" | "REPT" | "FIND" | "SEARCH" | "EXACT" | "VALUE" | "TEXT" => texts(mut env, name, args),
+        _ => arithmetic(mut env, name, args),
+    }
+}
+
+fn totals(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    match name {
+        "SUM" => is(total(nums(mut env, args)?)),
+        "PRODUCT" => {
+            let ns = nums(mut env, args)?
+            is(if ns.is_empty() { 0.0 } else { ns.fold(1.0, |a, b| a * b) })
+        },
+        "AVERAGE" => is(mean(nums(mut env, args)?)?),
+        "MIN" => is((nums(mut env, args)?).min() ?? 0.0),
+        "MAX" => is((nums(mut env, args)?).max() ?? 0.0),
+        "COUNT" => count(values(mut env, args).count(|v| match v {
+            Num(_) => true,
+            _ => false,
+        })),
+        "COUNTA" => count(values(mut env, args).len()),
+        "COUNTBLANK" => {
+            let r = range(mut env, args, 0)?
+            count(r.cols() * r.rows() - env.filled(r).count(|c| c.1 != value.Words("")))
+        },
+        "MEDIAN" => {
+            let ns = (nums(mut env, args)?).sort()
+            let mid = ns.len() / 2
+            if ns.is_empty() { Err(value.NotNum) } else if ns.len() % 2 == 1 { is(ns[mid]) } else { is((ns[mid - 1] + ns[mid]) / 2.0) }
+        },
+        "MODE" => {
+            let ns = nums(mut env, args)?
+            // Runs of equal numbers, by how long they are and who came first.
+            let mut best: Option[(Int, Int)] = None
+            let order = ns.with_index().map(|n| (n.1 + 0.0, n.0)).sort()
+            for run in order.chunk_by(|n| n.0) {
+                let first = run[0].1
+                if run.len() > (best?.0 ?? 1) || Some(run.len()) == best?.0 && first < (best?.1 ?? 0) { best = Some((run.len(), first)) }
+            }
+            match best {
+                Some((_, i)) => Ok(value.Num(ns[i])),
+                None => Err(value.NA),
+            }
+        },
+        "SPARK" => Ok(value.Spark(thin(nums(mut env, args)?))),
+        "VAR" => is(variance(nums(mut env, args)?)?),
+        "STDEV" => is((variance(nums(mut env, args)?)?).sqrt()),
+        "LARGE" | "SMALL" => {
+            let ns = (nums(mut env, args.take(1))?).sort()
+            let i = int(mut env, args, 1)?
+            match ns.get(if name == "LARGE" { ns.len() - i } else { i - 1 }) {
+                Some(n) => Ok(value.Num(n)),
+                None => Err(value.NotNum),
+            }
+        },
+        "RANK" => {
+            let n = num(mut env, args, 0)?
+            let ascending = num_or(mut env, args, 2, 0.0)? != 0.0
+            if args.len() < 2 { return Err(value.WrongType) }
+            let ns = nums(mut env, [args[1]])?
+            if !ns.any(|m| m == n) { return Err(value.NA) }
+            count(1 + ns.count(|m| if ascending { m < n } else { m > n }))
+        },
+        // SUMPRODUCT
+        _ => {
+            let mut rects: List[refs.Rect] = []
+            for i in 0..<args.len() { rects.push(range(mut env, args, i)?) }
+            let Some(first) = rects.first() else { return Err(value.WrongType) }
+            if rects.any(|r| !r.same_shape(first)) { return Err(value.WrongType) }
+            let mut sum = 0.0
+            for (p, _) in env.filled(first) {
+                let mut product = 1.0
+                for r in rects {
+                    product = product * match env.get(refs.pos(r.min.col + p.col - first.min.col, r.min.row + p.row - first.min.row)) {
+                        Num(n) => n,
+                        Fault(e) => { return Err(e) },
+                        _ => 0.0,
+                    }
+                }
+                sum = sum + product
+            }
+            is(sum)
+        },
+    }
+}
+
+fn conditional(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    match name {
+        "COUNTIF" if args.len() != 2 => Err(value.WrongType),
+        "COUNTIF" | "COUNTIFS" => count((matching(mut env, args)?).len()),
+        "SUMIF" | "AVERAGEIF" => {
+            if args.len() != 2 && args.len() != 3 { return Err(value.WrongType) }
+            let target = range(mut env, args, if args.len() == 3 { 2 } else { 0 })?
+            let hits = matching(mut env, args.take(2))?
+            let ns = nums_at(env, target, hits)?
+            is(if name == "SUMIF" { total(ns) } else { mean(ns)? })
+        },
+        "SUMIFS" => is(total(matched(mut env, args)?)),
+        "AVERAGEIFS" => is(mean(matched(mut env, args)?)?),
+        "MINIFS" => is((matched(mut env, args)?).min() ?? 0.0),
+        _ => is((matched(mut env, args)?).max() ?? 0.0),
+    }
+}
+
+fn arithmetic(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    match name {
+        "ABS" => is((num(mut env, args, 0)?).abs()),
+        "SIGN" => {
+            let n = num(mut env, args, 0)?
+            is(if n == 0.0 { 0.0 } else { maths.sign(n) })
+        },
+        "INT" => is(maths.floor(steps(num(mut env, args, 0)?, 1.0))),
+        "ROUND" => {
+            let n = num(mut env, args, 0)?
+            is(value.round_half_up(n, clamp(num_or(mut env, args, 1, 0.0)?)))
+        },
+        "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
+            let n = num(mut env, args, 0)?
+            is(round_toward(n, num_or(mut env, args, 1, 0.0)?, name == "ROUNDUP"))
+        },
+        "CEILING" | "FLOOR" => {
+            let n = num(mut env, args, 0)?
+            let step = (num_or(mut env, args, 1, 1.0)?).abs()
+            if step == 0.0 { return is(0.0) }
+            let q = steps(n, step)
+            is((if name == "CEILING" { maths.ceil(q) } else { maths.floor(q) }) * step)
+        },
+        "MOD" => {
+            let n = num(mut env, args, 0)?
+            let d = num(mut env, args, 1)?
+            if d == 0.0 { Err(value.Div0) } else { is(n - d * maths.floor(n / d)) }
+        },
+        "SQRT" => is((num(mut env, args, 0)?).sqrt()),
+        "POWER" => {
+            let n = num(mut env, args, 0)?
+            is(maths.pow(n, num(mut env, args, 1)?))
+        },
+        "EXP" => is(maths.exp(num(mut env, args, 0)?)),
+        "LN" => is(maths.ln(num(mut env, args, 0)?)),
+        "LOG10" => is(maths.log10(num(mut env, args, 0)?)),
+        "LOG" => {
+            let base = num_or(mut env, args, 1, 10.0)?
+            let n = num(mut env, args, 0)?
+            is(if base == 10.0 { maths.log10(n) } else { maths.ln(n) / maths.ln(base) })
+        },
+        "PI" => is(maths.pi()),
+        "SIN" => is(maths.sin(num(mut env, args, 0)?)),
+        "COS" => is(maths.cos(num(mut env, args, 0)?)),
+        "TAN" => is(maths.tan(num(mut env, args, 0)?)),
+        "RAND" => is(random(mut env)),
+        "RANDBETWEEN" => {
+            let lo = maths.ceil(num(mut env, args, 0)?)
+            let hi = maths.floor(num(mut env, args, 1)?)
+            if lo > hi { Err(value.NotNum) } else { is(lo + maths.floor(random(mut env) * (hi - lo + 1.0))) }
+        },
+        _ => Err(value.NoName),
+    }
+}
+
+fn logic(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    match name {
+        "IF" => {
+            let branch = if (val(mut env, args, 0)?).as_bool()? { 1 } else { 2 }
+            if branch == 2 && args.len() < 3 { truth(false) } else { zero_if_empty(raw(mut env, args, branch)?) }
+        },
+        "IFS" => {
+            let mut i = 0
+            while i < args.len() {
+                if (val(mut env, args, i)?).as_bool()? { return zero_if_empty(raw(mut env, args, i + 1)?) }
+                i = i + 2
+            }
+            Err(value.NA)
+        },
+        "SWITCH" => {
+            let v = val(mut env, args, 0)?
+            let mut i = 1
+            while i + 1 < args.len() {
+                if (val(mut env, args, i)?).compare(v) == 0 { return raw(mut env, args, i + 1) }
+                i = i + 2
+            }
+            if i < args.len() { raw(mut env, args, i) } else { Err(value.NA) }
+        },
+        "AND" => truth((bools(mut env, args)?).all(|b| b)),
+        "OR" => truth((bools(mut env, args)?).any(|b| b)),
+        "NOT" => truth(!(val(mut env, args, 0)?).as_bool()?),
+        "IFERROR" => match raw(mut env, args, 0)? {
+            Fault(_) => raw(mut env, args, 1),
+            v => zero_if_empty(v),
+        },
+        "IFNA" => match raw(mut env, args, 0)? {
+            Fault(NA) => raw(mut env, args, 1),
+            v => zero_if_empty(v),
+        },
+        "ISBLANK" => truth((raw(mut env, args, 0)?).is_empty()),
+        "ISNUMBER" => truth((raw(mut env, args, 0)?).rank() == 0),
+        "ISTEXT" => truth((raw(mut env, args, 0)?).rank() == 1),
+        // ISERROR
+        _ => truth((raw(mut env, args, 0)?).rank() == 4),
+    }
+}
+
+fn lookup(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    match name {
+        "VLOOKUP" | "HLOOKUP" => {
+            let vertical = name == "VLOOKUP"
+            let want = val(mut env, args, 0)?
+            let r = range(mut env, args, 1)?
+            let index = int(mut env, args, 2)?
+            let approx = if has(args, 3) { (val(mut env, args, 3)?).as_bool()? } else { true }
+            if index < 1 { return Err(value.WrongType) }
+            if index > (if vertical { r.cols() } else { r.rows() }) { return Err(value.NoRef) }
+            let keys = refs.rect(r.min, if vertical { refs.pos(r.min.col, r.max.row) } else { refs.pos(r.max.col, r.min.row) })
+            let i = position(env, want, keys, approx)?
+            zero_if_empty(env.get(if vertical { refs.pos(r.min.col + index - 1, r.min.row + i) } else { refs.pos(r.min.col + i, r.min.row + index - 1) }))
+        },
+        "XLOOKUP" => {
+            let keys = range(mut env, args, 1)?
+            let results = range(mut env, args, 2)?
+            if !keys.same_shape(results) { return Err(value.WrongType) }
+            let want = val(mut env, args, 0)?
+            match position(env, want, keys, false) {
+                Ok(i) => zero_if_empty(env.get(if keys.cols() == 1 { refs.pos(results.min.col, results.min.row + i) } else { refs.pos(results.min.col + i, results.min.row) })),
+                Err(e) => if has(args, 3) { raw(mut env, args, 3) } else { Err(e) },
+            }
+        },
+        "MATCH" => {
+            let want = val(mut env, args, 0)?
+            let r = range(mut env, args, 1)?
+            let kind = num_or(mut env, args, 2, 1.0)?
+            if kind >= 0.0 { return count(position(env, want, r, kind > 0.0)? + 1) }
+            // Descending data: the last value not less than it.
+            match env.filled(r).take_while(|c| c.1.compare(want) >= 0).last() {
+                Some((p, _)) => count(p.row - r.min.row + p.col - r.min.col + 1),
+                None => Err(value.NA),
+            }
+        },
+        "INDEX" => {
+            let r = range(mut env, args, 0)?
+            let two = has(args, 2)
+            let mut row = 1
+            let mut col = 1
+            if two || r.rows() > 1 {
+                row = int(mut env, args, 1)?
+                if two { col = int(mut env, args, 2)? }
+            } else {
+                col = int(mut env, args, 1)?
+            }
+            if row < 1 || col < 1 || row > r.rows() || col > r.cols() { return Err(value.NoRef) }
+            zero_if_empty(env.get(refs.pos(r.min.col + col - 1, r.min.row + row - 1)))
+        },
+        "CHOOSE" => {
+            let i = int(mut env, args, 0)?
+            if i < 1 || i >= args.len() { Err(value.WrongType) } else { raw(mut env, args, i) }
+        },
+        "ROW" => count((if has(args, 0) { (range(mut env, args, 0)?).min.row } else { env.at.row }) + 1),
+        "COLUMN" => count((if has(args, 0) { (range(mut env, args, 0)?).min.col } else { env.at.col }) + 1),
+        "ROWS" => count((range(mut env, args, 0)?).rows()),
+        _ => count((range(mut env, args, 0)?).cols()),
+    }
+}
+
+fn texts(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    match name {
+        "CONCAT" | "CONCATENATE" => {
+            let mut out = ""
+            for v in values(mut env, args) {
+                out = out + v.as_text()?
+                check_len(out.len())?
+            }
+            written(out)
+        },
+        "TEXTJOIN" => {
+            let sep = text(mut env, args, 0)?
+            let skip = (val(mut env, args, 1)?).as_bool()?
+            let mut parts: List[Str] = []
+            for v in values(mut env, args.skip(2)) {
+                let s = v.as_text()?
+                if !skip || s != "" { parts.push(s) }
+            }
+            written(parts.join(sep))
+        },
+        "LEFT" | "RIGHT" => {
+            let s = (text(mut env, args, 0)?).chars()
+            let n = if has(args, 1) { int(mut env, args, 1)? } else { 1 }
+            if n < 0 { return Err(value.WrongType) }
+            written(if name == "LEFT" { s.take(n) } else { s.skip((s.len() - n).max(0)) }.join(""))
+        },
+        "MID" => {
+            let start = int(mut env, args, 1)?
+            let n = int(mut env, args, 2)?
+            if start < 1 || n < 0 { return Err(value.WrongType) }
+            written((text(mut env, args, 0)?).chars().skip(start - 1).take(n).join(""))
+        },
+        "LEN" => count((text(mut env, args, 0)?).chars().len()),
+        "UPPER" => written(words.upper(text(mut env, args, 0)?)),
+        "LOWER" => written(words.lower(text(mut env, args, 0)?)),
+        "PROPER" => {
+            let mut out = ""
+            let mut start = true
+            for c in (text(mut env, args, 0)?).chars() {
+                out = out + (if start { words.upper(c) } else { words.lower(c) })
+                start = !words.is_letter(c)
+            }
+            written(out)
+        },
+        "TRIM" => written(words.split_space(text(mut env, args, 0)?).join(" ")),
+        "SUBSTITUTE" => {
+            let s = text(mut env, args, 0)?
+            let from = text(mut env, args, 1)?
+            let to = text(mut env, args, 2)?
+            if from == "" { return written(s) }
+            check_len(s.len() + (s.split(from).len() - 1) * to.len())?
+            written(s.replace(from, to))
+        },
+        "REPT" => {
+            let s = text(mut env, args, 0)?
+            let n = int(mut env, args, 1)?
+            if n < 0 { return Err(value.WrongType) }
+            check_len(s.len() * n)?
+            written(if s == "" { "" } else { words.repeat(s, n) })
+        },
+        "FIND" | "SEARCH" => {
+            let mut what = text(mut env, args, 0)?
+            let mut s = text(mut env, args, 1)?
+            if name == "SEARCH" {
+                what = words.lower(what)
+                s = words.lower(s)
+            }
+            let start = if has(args, 2) { int(mut env, args, 2)? } else { 1 }
+            if start < 1 { return Err(value.WrongType) }
+            let rest = s.chars().skip(start - 1).join("")
+            match rest.index_of(what) {
+                Some(at) => count(start + rest.slice(0, at).chars().len()),
+                None => Err(value.WrongType),
+            }
+        },
+        "EXACT" => {
+            let a = text(mut env, args, 0)?
+            truth(a == text(mut env, args, 1)?)
+        },
+        "VALUE" => is((val(mut env, args, 0)?).as_num()?),
+        // TEXT
+        _ => {
+            let v = val(mut env, args, 0)?
+            let pat = text(mut env, args, 1)?
+            match v.as_num() {
+                Ok(n) => written(format_pattern(n, pat)),
+                Err(_) => written(v.as_text()?),
+            }
+        },
+    }
+}
+
+fn dates(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    match name {
+        "TODAY" => is(maths.floor(env.now)),
+        "NOW" => is(env.now),
+        "DATE" => {
+            let y0 = int(mut env, args, 0)?
+            let m = int(mut env, args, 1)?
+            let d = int(mut env, args, 2)?
+            let y = if y0 >= 0 && y0 < 1900 { y0 + 1900 } else { y0 }
+            if y.abs() > 9999 || m.abs() > 120_000 { return Err(value.NotNum) }
+            let s = date.serial(y, m, d)
+            let _ = civil(s)?
+            is(s)
+        },
+        "YEAR" => count((civil(num(mut env, args, 0)?)?).0),
+        "MONTH" => count((civil(num(mut env, args, 0)?)?).1),
+        "DAY" => count((civil(num(mut env, args, 0)?)?).2),
+        "HOUR" => is(maths.floor(maths.rem(num(mut env, args, 0)?, 1.0) * 24.0 + 1e-9)),
+        "MINUTE" => is(maths.rem(maths.floor(maths.rem(num(mut env, args, 0)?, 1.0) * 1440.0 + 1e-6), 60.0)),
+        "WEEKDAY" => {
+            let day = date.weekday(num(mut env, args, 0)?)
+            match (num_or(mut env, args, 1, 1.0)?).to_int() {
+                1 => count(day + 1),
+                2 => count((day + 6) % 7 + 1),
+                3 => count((day + 6) % 7),
+                _ => Err(value.NotNum),
+            }
+        },
+        "DAYS" => {
+            let end = maths.floor(num(mut env, args, 0)?)
+            is(end - maths.floor(num(mut env, args, 1)?))
+        },
+        "EDATE" => {
+            let n = num(mut env, args, 0)?
+            is(add_months(n, int(mut env, args, 1)?)?)
+        },
+        "EOMONTH" => {
+            let n = num(mut env, args, 0)?
+            let (y, m, _) = civil(add_months(n, int(mut env, args, 1)?)?)?
+            is(date.serial(y, m + 1, 0))
+        },
+        // NETWORKDAYS
+        _ => {
+            let s = maths.floor(num(mut env, args, 0)?)
+            let e = maths.floor(num(mut env, args, 1)?)
+            let lo = if s < e { s } else { e }
+            let hi = if s < e { e } else { s }
+            let _ = civil(lo)?
+            let _ = civil(hi)?
+            let days = (hi - lo).to_int() + 1
+            let rest = (0..<days % 7).count(|i| {
+                let d = date.weekday(lo + i.to_float())
+                d != 0 && d != 6
+            })
+            count((days / 7 * 5 + rest) * (if s > e { -1 } else { 1 }))
+        },
+    }
+}
+
+fn money(mut env: run.Run, name: Str, args: List[parse.Expr]) -> value.Res[value.Value] {
+    let rate = num(mut env, args, 0)?
+    if name == "NPV" {
+        if rate == -1.0 { return Err(value.Div0) }
+        let ns = nums(mut env, args.skip(1))?
+        return is(total(ns.with_index().map(|n| n.1 / maths.powi(1.0 + rate, n.0 + 1))))
+    }
+    let n = num(mut env, args, 1)?
+    // PMT takes the present value here, FV and PV the payment
+    let a = num(mut env, args, 2)?
+    let b = num_or(mut env, args, 3, 0.0)?
+    let g = maths.pow(1.0 + rate, n)
+    match name {
+        "PMT" => if n == 0.0 { Err(value.NotNum) } else if rate == 0.0 { is(-(a + b) / n) } else { is(-rate * (a * g + b) / (g - 1.0)) },
+        "FV" => is(if rate == 0.0 { -(b + a * n) } else { -(b * g + a * (g - 1.0) / rate) }),
+        _ => is(if rate == 0.0 { -(b + a * n) } else { -(b + a * (g - 1.0) / rate) / g }),
+    }
+}
+
+// The first and last place in `pat` that is a `0` or a `#`.
+fn digit_run(pat: Str) -> Option[(Int, Int)] {
+    let at = pat.bytes().with_index().filter(|b| b.1 == 48 || b.1 == 35)
+    Some(((at.first()?).0, (at.last()?).0))
+}
+
+// The common `TEXT` patterns: date codes, `0.00`, `#,##0`, `$`, and `%`.
+fn format_pattern(x: Float, pat: Str) -> Str {
+    let lower = pat.to_lower()
+    let plain = value.display(value.Num(x), value.Auto, None)
+    if lower.contains("y") || lower.contains("d") || lower.contains("mm") { return date.pattern(x, pat) ?? plain }
+    let Some((start, last)) = digit_run(pat) else { return plain }
+    let suffix = pat.slice(last + 1, pat.len())
+    let digits = pat.slice(start, last + 1)
+    let n = if suffix.contains("%") { x * 100.0 } else { x }
+    let (whole, frac) = words.split_once(digits, ".") ?? (digits, "")
+    let mut s = value.grouped(n.abs(), frac.len())
+    if !whole.contains(",") { s = s.replace(",", "") }
+    let need = frac.split("0").len() - 1
+    while frac.ends_with("#") && s.contains(".") && s.ends_with("0") && s.len() - (s.index_of(".") ?? 0) - 1 > need {
+        s = s.slice(0, s.len() - 1)
+    }
+    if s.ends_with(".") { s = s.slice(0, s.len() - 1) }
+    let have = s.split(".")[0].len()
+    let pad = words.repeat("0", whole.split("0").len() - 1 - have)
+    let sign = if n < 0.0 && s.bytes().any(|b| b >= 49 && b <= 57) { "-" } else { "" }
+    sign + pat.slice(0, start) + pad + s + suffix
+}

@@ -1,0 +1,266 @@
+// What the window shows, and how a table changes.
+use app/grid
+use app/samples
+use app/store
+use engine/date
+use engine/refs
+use engine/run
+use engine/sheet
+use engine/value
+use ui
+
+fn undo_limit() -> Int { 200 }
+
+// Cells on the clipboard, kept so a paste inside the app carries formulas and
+// styles.
+pub struct Clip {
+    // The text also given to the system's clipboard. Another program's copy
+    // replaces it there, and then this no longer applies.
+    pub text: Str,
+    pub doc: Str,
+    pub rect: refs.Rect,
+    pub cells: List[sheet.Cell],
+    pub cut: Bool,
+}
+
+// What a held pointer is doing in the grid.
+pub enum Hold {
+    Nothing,
+    Selecting,
+    Columns,
+    Rows,
+    // Writing a reference into the formula being edited.
+    Pointing(refs.Pos),
+    Filling(refs.Rect),
+    // A column's edge: the column, its width before, and where it was pressed.
+    Resizing(Int, Float, Float),
+}
+
+// Where a cell is being edited.
+pub enum Place {
+    InCell,
+    InBar,
+}
+
+pub struct Editing {
+    pub pos: refs.Pos,
+    pub place: Place,
+    // Started by typing over the cell, so arrow keys finish the entry instead
+    // of moving the caret.
+    pub fresh: Bool,
+    pub text: Str,
+    // The selection in the text, in bytes; the caret is at its end.
+    pub from: Int,
+    pub to: Int,
+    // The last reference written by pointing: where it starts and its text.
+    // The next one replaces it while the caret is still at its end.
+    pub pointed: Option[(Int, Str)],
+    // The cells it names, from the first one pressed.
+    pub point: (refs.Pos, refs.Pos),
+    // The highlighted completion.
+    pub pick: Int,
+}
+
+// What the window has to do for the app.
+pub enum Task {
+    Copy(Str),
+    Paste,
+    Import,
+    // The file's name and what goes in it.
+    Export(Str, Str),
+}
+
+// Some rows of the open table as they were drawn, for these columns and with
+// these of their numbers lit.
+pub struct Block {
+    pub cols: (Int, Int),
+    pub on: (Int, Int),
+    pub cells: ui.Picture,
+    pub numbers: ui.Picture,
+}
+
+pub struct App {
+    pub docs: List[store.Doc],
+    // Index into `docs` of the table on screen.
+    pub open: Int,
+    pub calc: sheet.Calc,
+    pub editing: Option[Editing],
+    // The table's name as it is being typed.
+    pub title: Str,
+    // what is selected in the title while it is being written
+    pub naming: Option[(Int, Int)],
+    pub search: Str,
+    // the list's previews, each with when its table was changed
+    pub previews: Map[Str, (Int, Str)],
+    // Deleted tables, newest first.
+    pub deleted: List[store.Deleted],
+    // Tables deleted since the last edit, which Undo brings back, last first.
+    pub undeletes: List[Str],
+    pub clip: Option[Clip],
+    pub hold: Hold,
+    // Return goes back to the column a run of Tabs began in.
+    pub tab_from: Option[Int],
+    pub view: grid.View,
+    // the rows in sight, by the number of their block
+    pub blocks: Map[Int, Block],
+    // Milliseconds since 1970, and how far the local time is ahead of UTC.
+    // The window keeps them.
+    pub now: Int,
+    pub ahead: Int,
+    // For the window, which empties them: what to do, the tables to write,
+    // the ones to remove for good, and whether the deleted ones changed.
+    pub tasks: List[Task],
+    pub unsaved: List[Str],
+    pub purged: List[Str],
+    pub deleted_changed: Bool,
+    // What went wrong last, for the line under the grid.
+    pub trouble: Str,
+}
+
+// The app over what was saved, or over the samples when nothing ever was.
+pub fn launch(saved: Option[store.Loaded], now: Int, ahead: Int) -> App {
+    let mut docs = match saved {
+        Some(l) => l.docs,
+        None => samples.all(now),
+    }
+    if docs.is_empty() { docs.push(store.doc("{now}", "", now, sheet.new())) }
+    let mut a = App {
+        docs,
+        open: 0,
+        calc: sheet.no_calc(),
+        editing: None,
+        title: "",
+        naming: None,
+        search: "",
+        previews: map(),
+        deleted: saved?.deleted ?? [],
+        undeletes: [],
+        clip: None,
+        hold: Nothing,
+        tab_from: None,
+        view: grid.View { x: 0.0, y: 0.0, width: 900.0, height: 700.0 },
+        blocks: map(),
+        now,
+        ahead,
+        tasks: [],
+        unsaved: if saved.is_none() { docs.map(|d| d.id) } else { [] },
+        purged: [],
+        deleted_changed: false,
+        trouble: if let Some(l) = saved && !l.unread.is_empty() { "Not a table: {l.unread.join(", ")}" } else { "" },
+    }
+    a.show(0)
+    a
+}
+
+pub fn doc(self: App) -> store.Doc { self.docs[self.open] }
+
+pub fn sheet(self: App) -> sheet.Sheet { self.docs[self.open].sheet }
+
+pub fn sel(self: App) -> store.Selection { self.docs[self.open].sel }
+
+// The local date and time as a spreadsheet serial.
+pub fn serial(self: App) -> Float { (self.now + self.ahead).to_float() / 86_400_000.0 + date.unix_epoch().to_float() }
+
+pub fn show(mut self: App, i: Int) {
+    self.open = i
+    self.title = self.docs[i].title
+    self.editing = None
+    self.hold = Nothing
+    self.tab_from = None
+    self.view.x = 0.0
+    self.view.y = 0.0
+    self.recalc()
+}
+
+pub fn recalc(mut self: App) {
+    let now = self.serial()
+    self.blocks = map()
+    self.calc.run(self.docs[self.open].sheet, now)
+}
+
+// Puts the selection there, as much of it as is on the sheet.
+pub fn choose(mut self: App, active: refs.Pos, far: refs.Pos) { self.docs[self.open].pick(store.Selection { active, far }) }
+
+pub fn reveal(mut self: App, p: refs.Pos) { self.view = grid.reveal(self.sheet(), self.view, p) }
+
+pub fn scroll(mut self: App, dx: Float, dy: Float) { self.view = grid.scrolled(self.sheet(), self.view, dx, dy) }
+
+// Runs one undoable change to the open table.
+pub fn change(mut self: App, f: fn(mut sheet.Sheet)) { self.change_at(self.open, f) }
+
+// Runs one undoable change to the table at `i`, which then heads the list.
+pub fn change_at(mut self: App, i: Int, f: fn(mut sheet.Sheet)) {
+    let mut d = self.docs[i]
+    let before = d.sheet
+    f(mut d.sheet)
+    if d.sheet == before { return }
+    let sel = d.sel
+    d.pick(sel)
+    d.undo.push((before, sel))
+    if d.undo.len() > undo_limit() { d.undo = d.undo.skip(1) }
+    d.redo = []
+    self.docs[i] = d
+    self.touched_at(i)
+}
+
+// Marks a table edited now, which moves it to the top of the list.
+pub fn touched_at(mut self: App, i: Int) {
+    self.undeletes = []
+    let mut d = self.docs[i]
+    d.modified = self.now
+    self.write(d.id)
+    self.docs = [d] + self.docs.take(i) + self.docs.skip(i + 1)
+    if i == self.open {
+        self.open = 0
+        self.recalc()
+    } else if i > self.open {
+        self.open = self.open + 1
+    }
+}
+
+// Has a table written.
+pub fn write(mut self: App, id: Str) {
+    if !self.unsaved.contains(id) { self.unsaved.push(id) }
+}
+
+pub fn index_of(self: App, id: Str) -> Option[Int] {
+    for (i, d) in self.docs.with_index() {
+        if d.id == id { return Some(i) }
+    }
+    None
+}
+
+// Puts a new table at the top of the list, leaving the open one on screen.
+pub fn add_doc(mut self: App, title: Str, s: sheet.Sheet) {
+    let mut id = self.now
+    while self.index_of("{id}").is_some() || self.deleted.any(|d| d.doc.id == "{id}") { id = id + 1 }
+    self.docs = [store.doc("{id}", title, self.now, s)] + self.docs
+    self.write("{id}")
+    self.open = self.open + 1
+}
+
+// The active cell's style, which the menus show.
+pub fn style(self: App) -> sheet.Style { self.sheet().style(self.sel().active) }
+
+// The active cell's format, including one a formula took from its inputs.
+pub fn shown_format(self: App) -> value.Format { self.calc.values.get(self.sel().active)?.format ?? self.style().format }
+
+// The tables that match the search, in list order.
+pub fn listed(self: App) -> List[store.Doc] {
+    let q = self.search.trim().to_lower()
+    self.docs.filter(|d| q == "" || d.title.to_lower().contains(q) || d.sheet.cells.entries().any(|e| e.1.input.to_lower().contains(q)))
+}
+
+test "a change can be undone, heads the list and is written" {
+    let mut a = launch(None, 1_000_000, 0)
+    assert_eq(a.unsaved.len(), 4)
+    a.unsaved = []
+    a.now = 2_000_000
+    a.change_at(2, |mut s: sheet.Sheet| s.enter(refs.pos(0, 0), "Changed"))
+    assert_eq((a.docs[0].id, a.open, a.unsaved), ("mortgage", 1, ["mortgage"]))
+    assert_eq(a.docs[0].undo.len(), 1)
+    a.change_at(0, |mut s: sheet.Sheet| s.enter(refs.pos(0, 0), "Changed"))
+    assert_eq(a.docs[0].undo.len(), 1)
+    a.search = "azulejo"
+    assert_eq(a.listed().map(|d| d.id), ["trip"])
+}

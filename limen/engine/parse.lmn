@@ -1,0 +1,332 @@
+// Formula text to tokens to an expression tree. Tokens keep their places in the
+// text, so references can be highlighted while editing and rewritten in place
+// when cells move.
+use refs
+use value
+
+pub enum Tok {
+    TNum(Float),
+    TStr(Str),
+    TName(Str),
+    TRef(refs.Reference),
+    TErr(value.ErrorKind),
+    TOp(Op),
+    TPercent,
+    Open,
+    Close,
+    Comma,
+}
+
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Concat,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+// A token, and the bytes of the text it is from `start` up to `end`.
+pub struct Token {
+    pub tok: Tok,
+    pub start: Int,
+    pub end: Int,
+}
+
+pub enum Expr {
+    ENum(Float),
+    EStr(Str),
+    EBool(Bool),
+    EErr(value.ErrorKind),
+    ERef(refs.Reference),
+    // A left-out argument, as in `IF(A1,,2)`.
+    Missing,
+    Neg(Expr),
+    Plus(Expr),
+    Hundredth(Expr),
+    Binary(Op, Expr, Expr),
+    Call(Str, List[Expr]),
+}
+
+// The cells an expression reads.
+pub fn reads(self: Expr) -> List[refs.Rect] {
+    match self {
+        ERef(r) => [r.rect()],
+        Neg(a) | Plus(a) | Hundredth(a) => a.reads(),
+        Binary(_, a, b) => a.reads() + b.reads(),
+        Call(_, args) => args.flat_map(|a| a.reads()),
+        _ => [],
+    }
+}
+
+fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+
+fn is_letter(c: Int) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+// Of a name: letters, digits, `.` and `_`.
+fn is_name(c: Int) -> Bool { is_letter(c) || is_digit(c) || c == 46 || c == 95 }
+
+// The byte at `i`, 0 past the end.
+fn at(b: Bytes, i: Int) -> Int { b.get(i) ?? 0 }
+
+// Tokenizes as much of `src` as is well formed. The flag is false when it
+// stopped early, as it does on text still being typed.
+pub fn tokenize(src: Str) -> (List[Token], Bool) {
+    let b = src.to_bytes()
+    let mut out: List[Token] = []
+    let mut i = 0
+    while i < b.len() {
+        let start = i
+        let c = b[i]
+        if c == 32 || c == 9 || c == 10 || c == 12 || c == 13 {
+            i = i + 1
+            continue
+        }
+        let tok = if c == 34 {
+            let mut end = i + 1
+            while true {
+                while end < b.len() && b[end] != 34 { end = end + 1 }
+                if end >= b.len() { return (out, false) }
+                if at(b, end + 1) != 34 { break }
+                end = end + 2
+            }
+            i = end + 1
+            TStr(src.slice(start + 1, end).replace("\"\"", "\""))
+        } else if c == 35 {
+            let rest = src.slice(i, i + 8)
+            let Some(kind) = value.error_kinds().find(|k| rest.starts_with(k.text())) else { return (out, false) }
+            i = i + kind.text().len()
+            TErr(kind)
+        } else if is_name(c) || c == 36 {
+            if let Some((reference, end)) = scan_ref(src, b, i) {
+                i = end
+                TRef(reference)
+            } else if is_digit(c) || c == 46 {
+                i = i + value.scan_number(b, i)
+                let Some(n) = value.read_decimal(src.slice(start, i)) else { return (out, false) }
+                TNum(n)
+            } else if c == 36 {
+                return (out, false)
+            } else {
+                while i < b.len() && is_name(b[i]) { i = i + 1 }
+                TName(src.slice(start, i).to_upper())
+            }
+        } else {
+            let next = at(b, i + 1)
+            i = i + 1
+            match c {
+                60 => match next {
+                    62 => {
+                        i = i + 1
+                        TOp(Ne)
+                    },
+                    61 => {
+                        i = i + 1
+                        TOp(Le)
+                    },
+                    _ => TOp(Lt),
+                },
+                62 => if next == 61 {
+                    i = i + 1
+                    TOp(Ge)
+                } else {
+                    TOp(Gt)
+                },
+                61 => TOp(Eq),
+                43 => TOp(Add),
+                45 => TOp(Sub),
+                42 => TOp(Mul),
+                47 => TOp(Div),
+                94 => TOp(Pow),
+                38 => TOp(Concat),
+                37 => TPercent,
+                40 => Open,
+                41 => Close,
+                44 | 59 => Comma,
+                _ => { return (out, false) },
+            }
+        }
+        out.push(Token { tok, start, end: i })
+    }
+    (out, true)
+}
+
+// A reference at byte `from` and where it ends. `LOG10(` and `A1B` are names,
+// not references.
+fn scan_ref(s: Str, b: Bytes, from: Int) -> Option[(refs.Reference, Int)] {
+    let (start, first_end) = scan_corner(s, b, from)?
+    let mut len = first_end
+    let mut end = None
+    if at(b, len) == 58 {
+        if let Some((corner, n)) = scan_corner(s, b, len + 1) && corner.col.is_some() == start.col.is_some() && corner.row.is_some() == start.row.is_some() {
+            end = Some(corner)
+            len = n
+        }
+    }
+    if end.is_none() && (start.col.is_none() || start.row.is_none()) { return None }
+    let c = at(b, len)
+    if is_name(c) || c == 40 || c == 36 { None } else { Some((refs.Reference { start, end }, len)) }
+}
+
+fn scan_corner(s: Str, b: Bytes, from: Int) -> Option[(refs.Corner, Int)] {
+    let mut i = from
+    let mut dollar = at(b, i) == 36
+    if dollar { i = i + 1 }
+    let mut col = None
+    let mut end = i
+    while is_letter(at(b, end)) { end = end + 1 }
+    if end > i {
+        col = Some(refs.Axis { at: refs.col_index(s.slice(i, end))?, abs: dollar })
+        i = end
+        dollar = at(b, i) == 36
+        if dollar { i = i + 1 }
+    }
+    end = i
+    while is_digit(at(b, end)) { end = end + 1 }
+    let mut row = None
+    if end > i {
+        let mut n = 0
+        for k in i..<end { n = (n * 10 + b[k] - 48).min(1_000_000) }
+        if n == 0 || n > refs.max_rows() { return None }
+        row = Some(refs.Axis { at: n - 1, abs: dollar })
+        i = end
+    } else if dollar {
+        return None
+    }
+    if col.is_none() && row.is_none() { None } else { Some((refs.Corner { col, row }, i)) }
+}
+
+struct Parser {
+    toks: List[Token],
+    i: Int,
+    depth: Int,
+}
+
+// Deeper nesting than any person types; bounds the parser's and evaluator's
+// recursion.
+fn max_depth() -> Int { 64 }
+
+// Parses the text after `=`.
+pub fn parse(src: Str) -> value.Res[Expr] {
+    let (toks, complete) = tokenize(src)
+    if !complete { return Err(value.Broken) }
+    let mut p = Parser { toks, i: 0, depth: 0 }
+    let e = p.binary(0)?
+    if p.i == p.toks.len() { Ok(e) } else { Err(value.Broken) }
+}
+
+fn peek(self: Parser) -> Option[Tok] { self.toks.get(self.i)?.tok }
+
+fn eat(mut self: Parser, tok: Tok) -> Bool {
+    let hit = self.peek() == Some(tok)
+    if hit { self.i = self.i + 1 }
+    hit
+}
+
+fn binds(op: Op) -> Int {
+    match op {
+        Eq | Ne | Lt | Le | Gt | Ge => 1,
+        Concat => 2,
+        Add | Sub => 3,
+        Mul | Div => 4,
+        Pow => 5,
+    }
+}
+
+fn binary(mut self: Parser, min: Int) -> value.Res[Expr] {
+    let mut left = self.unary()?
+    let mut links = 0
+    while let Some(TOp(op)) = self.peek() && binds(op) > min {
+        links = links + 1
+        if links > 256 { return Err(value.Broken) }
+        self.i = self.i + 1
+        let right = self.binary(binds(op))?
+        left = Binary(op, left, right)
+    }
+    Ok(left)
+}
+
+fn unary(mut self: Parser) -> value.Res[Expr] {
+    self.depth = self.depth + 1
+    if self.depth > max_depth() { return Err(value.Broken) }
+    let e = if self.eat(TOp(Sub)) {
+        Neg(self.unary()?)
+    } else if self.eat(TOp(Add)) {
+        Plus(self.unary()?)
+    } else {
+        let mut inner = self.primary()?
+        while self.eat(TPercent) { inner = Hundredth(inner) }
+        inner
+    }
+    self.depth = self.depth - 1
+    Ok(e)
+}
+
+fn primary(mut self: Parser) -> value.Res[Expr] {
+    let Some(tok) = self.peek() else { return Err(value.Broken) }
+    self.i = self.i + 1
+    match tok {
+        TNum(n) => Ok(ENum(n)),
+        TStr(s) => Ok(EStr(s)),
+        TErr(e) => Ok(EErr(e)),
+        TRef(r) => Ok(ERef(r)),
+        Open => {
+            let e = self.binary(0)?
+            if self.eat(Close) { Ok(e) } else { Err(value.Broken) }
+        },
+        TName(name) => {
+            if !self.eat(Open) {
+                return Ok(match name {
+                    "TRUE" => EBool(true),
+                    "FALSE" => EBool(false),
+                    _ => EErr(value.NoName),
+                })
+            }
+            let mut args: List[Expr] = []
+            if self.eat(Close) { return Ok(Call(name, args)) }
+            while true {
+                args.push(match self.peek() {
+                    Some(Comma | Close) => Missing,
+                    _ => self.binary(0)?,
+                })
+                if self.eat(Close) { break }
+                if !self.eat(Comma) { return Err(value.Broken) }
+            }
+            Ok(Call(name, args))
+        },
+        _ => Err(value.Broken),
+    }
+}
+
+// Every reference in a formula, with where it starts and ends in `input`
+// (which starts with `=`).
+pub fn references(input: Str) -> List[(refs.Reference, Int, Int)] {
+    let mut out: List[(refs.Reference, Int, Int)] = []
+    if !input.starts_with("=") { return out }
+    for t in tokenize(input.slice(1, input.len())).0 {
+        if let TRef(r) = t.tok { out.push((r, t.start + 1, t.end + 1)) }
+    }
+    out
+}
+
+fn rewrite(input: Str, f: fn(refs.Reference) -> Option[refs.Reference]) -> Str {
+    let mut out = ""
+    let mut last = 0
+    for (r, start, end) in references(input) {
+        out = out + input.slice(last, start) + (f(r)?.name() ?? value.NoRef.text())
+        last = end
+    }
+    out + input.slice(last, input.len())
+}
+
+// The input as it reads copied `dcol` columns right and `drow` rows down.
+pub fn shift_input(input: Str, dcol: Int, drow: Int) -> Str { rewrite(input, |r| r.shifted(dcol, drow)) }
+
+// The input after rows or columns are inserted or deleted.
+pub fn splice_input(input: Str, edit: refs.Splice) -> Str { rewrite(input, |r| r.spliced(edit)) }

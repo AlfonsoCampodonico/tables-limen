@@ -1,0 +1,116 @@
+// Text as Unicode has it, where Limen's own methods work on ASCII.
+use unicode
+
+// Lowercase, a sigma that ends a word included.
+pub fn lower(s: Str) -> Str {
+    if is_ascii(s) { return s.to_lower() }
+    let low = unicode.lower(s)
+    if !s.contains("Σ") { return low }
+    let from = s.chars()
+    let mut out = ""
+    for (i, c) in from.with_index() {
+        if c == "Σ" && i > 0 && is_letter(from[i - 1]) && !(i + 1 < from.len() && is_letter(from[i + 1])) {
+            out = out + "ς"
+        } else {
+            out = out + unicode.lower(c)
+        }
+    }
+    out
+}
+
+pub fn upper(s: Str) -> Str {
+    if is_ascii(s) { s.to_upper() } else { unicode.upper(s) }
+}
+
+pub fn is_ascii(s: Str) -> Bool {
+    let b = s.to_bytes()
+    for i in 0..<b.len() {
+        if b[i] > 127 { return false }
+    }
+    true
+}
+
+// A letter of any script: one with two cases, or past ASCII and not a sign.
+pub fn is_letter(c: Str) -> Bool {
+    if c.len() == 1 { return c.to_lower() >= "a" && c.to_lower() <= "z" }
+    if unicode.lower(c) != unicode.upper(c) { return true }
+    let cp = unicode.code_points(c).first() ?? 0
+    // Hebrew, Arabic, the scripts of South and East Asia
+    (cp >= 0x5d0 && cp < 0x660) || (cp >= 0x66e && cp < 0x2000) || (cp >= 0x3041 && cp < 0xa980) || (cp >= 0xac00 && cp < 0xd7a4) || (cp >= 0x20000 && cp < 0x323b0) || cp == 0xaa || cp == 0xba
+}
+
+pub fn is_space(c: Str) -> Bool {
+    match c {
+        " " | "\t" | "\n" | "\r" | "" | "" | "" | " " | " " | " " | " " | " " | " " | "　" => true,
+        _ => c >= "\u{2000}" && c <= "\u{200a}",
+    }
+}
+
+pub fn trim(s: Str) -> Str { trim_end(trim_start(s)) }
+
+fn trim_start(s: Str) -> Str {
+    if is_ascii(s) {
+        let b = s.to_bytes()
+        let mut i = 0
+        while i < b.len() && (b[i] == 32 || (b[i] >= 9 && b[i] <= 13)) { i = i + 1 }
+        return s.slice(i, s.len())
+    }
+    s.chars().skip_while(|c| is_space(c)).join("")
+}
+
+pub fn trim_end(s: Str) -> Str {
+    if is_ascii(s) {
+        let b = s.to_bytes()
+        let mut n = b.len()
+        while n > 0 && (b[n - 1] == 32 || (b[n - 1] >= 9 && b[n - 1] <= 13)) { n = n - 1 }
+        return s.slice(0, n)
+    }
+    s.chars().reverse().skip_while(|c| is_space(c)).reverse().join("")
+}
+
+// The words of a text, whatever is between them.
+pub fn split_space(s: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut word = ""
+    for c in s.chars() {
+        if is_space(c) {
+            if word != "" { out.push(word) }
+            word = ""
+        } else {
+            word = word + c
+        }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+pub fn same_ascii(a: Str, b: Str) -> Bool { a.len() == b.len() && a.to_lower() == b.to_lower() }
+
+// Without the zeros that say nothing: `1.50` is `1.5` and `2.0` is `2`.
+pub fn trim_zeros(s: Str) -> Str {
+    if !s.contains(".") { return s }
+    let b = s.to_bytes()
+    let mut n = b.len()
+    while n > 0 && b[n - 1] == 48 { n = n - 1 }
+    if n > 0 && b[n - 1] == 46 { n = n - 1 }
+    s.slice(0, n)
+}
+
+pub fn repeat(s: Str, n: Int) -> Str {
+    let mut out = ""
+    for _ in 0..<n { out = out + s }
+    out
+}
+
+// The start and the rest around the first `sep`.
+pub fn split_once(s: Str, sep: Str) -> Option[(Str, Str)] {
+    let i = s.index_of(sep)?
+    Some((s.slice(0, i), s.slice(i + sep.len(), s.len())))
+}
+
+test "words" {
+    assert_eq(lower("ΟΔΟΣ ΣΑ É"), "οδος σα é")
+    assert_eq(trim("\u{a0} a b \t"), "a b")
+    assert_eq(split_space("  a   b "), ["a", "b"])
+    assert_eq(["1.50", "2.0", "100", "0.10"].map(trim_zeros), ["1.5", "2", "100", "0.1"])
+}

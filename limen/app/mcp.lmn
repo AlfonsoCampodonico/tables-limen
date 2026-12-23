@@ -1,0 +1,246 @@
+// The Model Context Protocol server that local agents such as Claude Code
+// start.
+//
+// It speaks MCP over standard input and output. It answers what the tools are
+// itself and passes each call to the running app over a local connection, so
+// the person sees the edit and can undo it. With the app closed it works on
+// the saved tables itself.
+use app/agent
+use app/state
+use app/store
+use hex
+use json
+
+// The version without a handshake: each request names the version it uses.
+fn modern() -> Str { "2026-07-28" }
+
+// Versions that open with `initialize`, newest first.
+fn legacy() -> List[Str] { ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] }
+
+fn object(fields: List[(Str, json.Value)]) -> json.Value { json.Obj(fields.map(|f| json.field(f.0, f.1))) }
+
+fn failure(id: json.Value, code: Int, message: Str, data: Option[json.Value]) -> json.Value {
+    let mut error = [("code", json.Int(code)), ("message", json.Str(message))]
+    if let Some(d) = data { error.push(("data", d)) }
+    object([("jsonrpc", json.Str("2.0")), ("id", id), ("error", object(error))])
+}
+
+fn text_at(v: json.Value, path: List[Str]) -> Option[Str] {
+    let mut at = v
+    for key in path { at = at.get(key)? }
+    at.as_str()
+}
+
+fn tool_names() -> List[Str] { (agent.tools().as_list() ?? []).map(|t| t.get("name")?.as_str() ?? "") }
+
+// The reply to one message, or None for a notification. `run` runs a tool.
+pub fn respond(request: json.Value, version: Str, run: fn(Str, json.Value) -> agent.Reply) -> Option[json.Value] {
+    let id = request.get("id")?
+    let params = request.get("params") ?? json.Obj([])
+    let asked = text_at(params, ["_meta", "io.modelcontextprotocol/protocolVersion"])
+    if let Some(v) = asked && v != modern() {
+        return Some(failure(id, -32022, "Unsupported protocol version", Some(object([("supported", json.Arr([json.Str(modern())])), ("requested", json.Str(v))]))))
+    }
+    let info = object([("name", json.Str("tables")), ("title", json.Str("Tables")), ("version", json.Str(version))])
+    let can = object([("tools", json.Obj([]))])
+    let mut result = match text_at(request, ["method"]) ?? "" {
+        "server/discover" => [
+            ("supportedVersions", json.Arr([json.Str(modern())])),
+            ("capabilities", can),
+            ("instructions", json.Str(agent.instructions())),
+            ("ttlMs", json.Int(300_000)),
+            ("cacheScope", json.Str("public")),
+        ],
+        "initialize" => {
+            let theirs = text_at(params, ["protocolVersion"]) ?? ""
+            [
+                ("protocolVersion", json.Str(if legacy().contains(theirs) { theirs } else { legacy()[0] })),
+                ("capabilities", can),
+                ("serverInfo", info),
+                ("instructions", json.Str(agent.instructions())),
+            ]
+        },
+        "ping" => [],
+        "tools/list" => [("tools", agent.tools()), ("ttlMs", json.Int(300_000)), ("cacheScope", json.Str("public"))],
+        "tools/call" => {
+            let name = text_at(params, ["name"]) ?? ""
+            if !tool_names().contains(name) { return Some(failure(id, -32602, "Unknown tool: {name}", None)) }
+            let args = match params.get("arguments") {
+                None | Some(json.Null) => json.Obj([]),
+                Some(v) => v,
+            }
+            let (text, failed) = match run(name, args) {
+                Ok(v) => (json.stringify(v), false),
+                Err(e) => (e, true),
+            }
+            [("content", json.Arr([object([("type", json.Str("text")), ("text", json.Str(text))])])), ("isError", json.Bool(failed))]
+        },
+        method => { return Some(failure(id, -32601, "Unknown method: {method}", None)) },
+    }
+    if asked.is_some() {
+        result.push(("resultType", json.Str("complete")))
+        result.push(("_meta", object([("io.modelcontextprotocol/serverInfo", info)])))
+    }
+    Some(object([("jsonrpc", json.Str("2.0")), ("id", id), ("result", object(result))]))
+}
+
+// Reads requests until the agent closes standard input.
+pub fn serve(stdin: Stdin, stdout: Stdout, version: Str, run: fn(Str, json.Value) -> agent.Reply) {
+    while let Some(line) = stdin.read_line() {
+        if line.trim() == "" { continue }
+        let reply = match json.parse(line) {
+            Ok(request) => respond(request, version, run),
+            Err(e) => Some(failure(json.Null, -32700, e, None)),
+        }
+        if let Some(r) = reply { stdout.print(json.stringify(r)) }
+    }
+}
+
+// ---------- between the server and the app ----------
+
+// Where the running app takes calls, and the word that shows a caller can
+// read the tables' folder. Any program on the computer can reach the port.
+pub struct Door {
+    port: Int,
+    word: Str,
+}
+
+fn door_file() -> Str { "agent.json" }
+
+pub fn answer_ms() -> Int[ms] { 30s }
+
+fn read_line(c: Conn, clock: Clock, within: Int[ms]) -> Result[Str, IoError] {
+    let mut all = ""
+    while !all.contains("\n") {
+        let part = c.read_within(clock, within)?
+        if part == "" { return Err(Failed("the connection closed early")) }
+        all = all + part
+        if all.len() > 64_000_000 { return Err(Failed("the message is too long")) }
+    }
+    Ok(all.slice(0, all.index_of("\n") ?? 0))
+}
+
+fn reply_text(r: agent.Reply) -> Str {
+    json.stringify(match r {
+        Ok(v) => object([("ok", v)]),
+        Err(e) => object([("error", json.Str(e))]),
+    })
+}
+
+// Takes agents' calls while the app runs; `run` has the window do one. Each
+// connection carries one call: a line in, a line out.
+pub fn take(listen: Listen, fs: Fs, rand: Rand, clock: Clock, run: fn(Str, json.Value) -> agent.Reply) -> Result[(), IoError] {
+    let l = listen.on("127.0.0.1:0")?
+    defer l.close()
+    let word = hex.encode(rand.bytes(24))
+    fs.write(door_file(), json.encode(Door { port: l.port(), word }))?
+    defer {
+        let _ = fs.remove(door_file())
+    }
+    let _ = group g {
+        while let Ok(c) = l.accept() { g.go(|| answer(c, clock, word, run)) }
+    }
+    Ok(())
+}
+
+fn answer(c: Conn, clock: Clock, word: Str, run: fn(Str, json.Value) -> agent.Reply) {
+    defer c.close()
+    let Ok(line) = read_line(c, clock, 5s) else { return }
+    let Ok(call) = json.parse(line) else { return }
+    // nobody without the word learns anything
+    if text_at(call, ["word"]) != Some(word) { return }
+    let r = run(text_at(call, ["tool"]) ?? "", call.get("args") ?? json.Obj([]))
+    // an agent that hangs up early has nothing left to be told
+    let _ = c.write(reply_text(r) + "\n")
+}
+
+// Runs a tool: in the app when it is open, or else on the saved tables.
+pub fn forward(net: Net, fs: Fs, clock: Clock, ahead: Int, tool: Str, args: json.Value) -> agent.Reply {
+    if let Ok(text) = fs.read(door_file()) {
+        let door: Result[Door, Str] = json.decode(text)
+        if let Ok(d) = door && let Ok(c) = net.connect("127.0.0.1:{d.port}") {
+            defer c.close()
+            return ask(c, clock, d.word, tool, args)
+        }
+    }
+    alone(fs, clock.now_ms() / 1ms, ahead, tool, args)
+}
+
+fn ask(c: Conn, clock: Clock, word: Str, tool: Str, args: json.Value) -> agent.Reply {
+    let line = json.stringify(object([("word", json.Str(word)), ("tool", json.Str(tool)), ("args", args)]))
+    let lost = |e: IoError| "Couldn’t reach Tables: {e}"
+    c.write(line + "\n").map_error(lost)?
+    // a dialog holds the window up
+    let said = json.parse(read_line(c, clock, answer_ms() + 5s).map_error(lost)?)?
+    match (said.get("ok"), text_at(said, ["error"])) {
+        (Some(v), _) => Ok(v),
+        (_, Some(e)) => Err(e),
+        _ => Err("Tables closed before it answered."),
+    }
+}
+
+// Runs a tool on the saved tables, with no window.
+fn alone(fs: Fs, now: Int, ahead: Int, tool: Str, args: json.Value) -> agent.Reply {
+    if tool == "open_table" { return Err("Tables isn’t open, so there is no window to show it in. The other tools work without one.") }
+    let saved = store.load(fs, now).map_error(|e| "Couldn’t read the tables: {e}")?
+    let mut a = state.launch(saved, now, ahead)
+    let r = agent.call(mut a, tool, args)
+    if r.is_ok() { save(fs, mut a).map_error(|e| "Couldn’t save the tables: {e}")? }
+    r
+}
+
+// Writes what changed.
+pub fn save(fs: Fs, mut a: state.App) -> Result[(), IoError] {
+    for id in a.unsaved {
+        if let Some(i) = a.index_of(id) { store.save(fs, a.docs[i])? }
+    }
+    a.unsaved = []
+    if a.deleted_changed { store.save_deleted(fs, a.deleted.map(|d| (d.doc.id, d.at)))? }
+    a.deleted_changed = false
+    for id in a.purged { store.remove(fs, id)? }
+    a.purged = []
+    Ok(())
+}
+
+fn says(request: Str) -> Str {
+    let r = respond(json.parse(request) ?? panic("not JSON"), "1.0", |name, args| if name == "read_table" { Err("no such table") } else { Ok(args) })
+    match r {
+        Some(v) => json.stringify(v),
+        None => "nothing",
+    }
+}
+
+test "the protocol" {
+    assert(says("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\{\"protocolVersion\":\"2025-06-18\"}}").starts_with("\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"protocolVersion\":\"2025-06-18\",\"capabilities\":\{\"tools\":\{}},\"serverInfo\":\{\"name\":\"tables\""))
+    assert_eq(says("\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), "nothing")
+    assert_eq(says("\{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":\{\"name\":\"open_table\",\"arguments\":\{\"table\":\"x\"}}}"), "\{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":\{\"content\":[\{\"type\":\"text\",\"text\":\"\{\\\"table\\\":\\\"x\\\"}\"}],\"isError\":false}}")
+    assert(says("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"read_table\"}}").contains("\"text\":\"no such table\"}],\"isError\":true"))
+    assert(says("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"drop\"}}").contains("-32602"))
+    assert(says("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"dance\"}").contains("-32601"))
+    let modern = |v: Str| says("\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":\{\"_meta\":\{\"io.modelcontextprotocol/protocolVersion\":\"{v}\"}}}")
+    assert(modern("2026-07-28").contains("\"resultType\":\"complete\""))
+    assert(modern("2020-01-01").contains("-32022"))
+}
+
+test "calls reach the app, and the saved tables without it" (net: virtual Net, listen: virtual Listen, fs: virtual Fs, rand: Rand, clock: virtual Clock) {
+    let args = object([("title", json.Str("From an agent"))])
+    assert(forward(net, fs, clock, 0, "create_table", args).is_ok())
+    let titles = |r: agent.Reply| match r {
+        Ok(v) => (v.get("tables") ?? json.Null).as_list() ?? [],
+        Err(e) => panic(e),
+    }
+    assert_eq(titles(forward(net, fs, clock, 0, "list_tables", json.Obj([]))).len(), 5)
+    assert(forward(net, fs, clock, 0, "open_table", json.Obj([])).is_err())
+    let up: Chan[()] = channel(0)
+    let _ = group g until up.recv() {
+        g.go(|| {
+            let _ = take(listen, fs, rand, clock, |tool, _| Err("the app has {tool}"))
+        })
+        while !fs.exists(door_file()) { clock.sleep(10ms) }
+        assert_eq(forward(net, fs, clock, 0, "list_tables", json.Obj([])), Err("the app has list_tables"))
+        let c = net.connect("127.0.0.1:{(json.decode(fs.read(door_file()) ?? "") ?? Door { port: 0, word: "" }).port}") ?? panic("not there")
+        let _ = c.write("\{\"tool\":\"list_tables\",\"word\":\"guess\"}\n")
+        assert_eq(c.read(), Ok(""))
+        up.close()
+    }
+}
