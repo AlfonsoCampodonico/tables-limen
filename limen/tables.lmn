@@ -119,6 +119,8 @@ fn main(root: Root) -> Result[(), IoError] {
         mcp.serve(root.stdin, root.stdout, version(), |tool, args| mcp.forward(root.net, fs, clock, ahead(clock), tool, args))
         return Ok(())
     }
+    // the window's side starts while the tables are read
+    ui.soon(root.ui, "Tables")?
     let mut first = state.launch(store.load(fs, now(clock))?, now(clock), ahead(clock))
     let changes: Chan[Unwritten] = channel(64)
     changes.send(taken(mut first))
