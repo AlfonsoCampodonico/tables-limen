@@ -1,0 +1,209 @@
+// Cell positions, rectangles, and A1-style references as they appear in
+// formula text.
+
+// The largest sheet a reference may name.
+pub fn max_rows() -> Int { 100_000 }
+
+pub fn max_cols() -> Int { 702 }
+
+// A cell's zero-based position. Ordered by column first.
+pub struct Pos {
+    pub col: Int,
+    pub row: Int,
+}
+
+pub fn pos(col: Int, row: Int) -> Pos { Pos { col, row } }
+
+// `B3`
+pub fn name(self: Pos) -> Str { "{col_name(self.col)}{self.row + 1}" }
+
+// An inclusive rectangle of cells.
+pub struct Rect {
+    pub min: Pos,
+    pub max: Pos,
+}
+
+pub fn rect(a: Pos, b: Pos) -> Rect {
+    Rect { min: pos(a.col.min(b.col), a.row.min(b.row)), max: pos(a.col.max(b.col), a.row.max(b.row)) }
+}
+
+pub fn cell(p: Pos) -> Rect { Rect { min: p, max: p } }
+
+pub fn cols(self: Rect) -> Int { self.max.col - self.min.col + 1 }
+
+pub fn rows(self: Rect) -> Int { self.max.row - self.min.row + 1 }
+
+pub fn contains(self: Rect, p: Pos) -> Bool {
+    self.min.col <= p.col && p.col <= self.max.col && self.min.row <= p.row && p.row <= self.max.row
+}
+
+pub fn is_single(self: Rect) -> Bool { self.min == self.max }
+
+pub fn same_shape(self: Rect, o: Rect) -> Bool { self.cols() == o.cols() && self.rows() == o.rows() }
+
+// Every position, row by row.
+pub fn positions(self: Rect) -> List[Pos] {
+    let mut out: List[Pos] = []
+    for row in self.min.row..<self.max.row + 1 {
+        for col in self.min.col..<self.max.col + 1 {
+            out.push(pos(col, row))
+        }
+    }
+    out
+}
+
+// `B3`, or `B3:C9`
+pub fn name(self: Rect) -> Str {
+    if self.is_single() { self.min.name() } else { "{self.min.name()}:{self.max.name()}" }
+}
+
+// `0 -> A`, `25 -> Z`, `26 -> AA`.
+pub fn col_name(col: Int) -> Str {
+    let mut n = col
+    let mut out = ""
+    while true {
+        out = (65 + n % 26).to_char() + out
+        if n < 26 { break }
+        n = n / 26 - 1
+    }
+    out
+}
+
+pub fn col_index(name: Str) -> Option[Int] {
+    if name.is_empty() || name.len() > 3 { return None }
+    let mut n = 0
+    for b in name.to_upper().bytes() {
+        if b < 65 || b > 90 { return None }
+        n = n * 26 + b - 64
+    }
+    if n <= max_cols() { Some(n - 1) } else { None }
+}
+
+// One coordinate of a reference: `$` makes it absolute.
+pub struct Axis {
+    pub at: Int,
+    pub abs: Bool,
+}
+
+// One corner of a reference. `A:A` has no rows and `1:1` has no columns.
+pub struct Corner {
+    pub col: Option[Axis],
+    pub row: Option[Axis],
+}
+
+// A reference as written: `B2`, `$B$2:C9`, `A:A`, or `3:4`.
+pub struct Reference {
+    pub start: Corner,
+    pub end: Option[Corner],
+}
+
+fn low(a: Option[Axis]) -> Int { a?.at ?? 0 }
+
+fn high(a: Option[Axis], max: Int) -> Int { a?.at ?? (max - 1) }
+
+// The cells it names, open sides running to the sheet's edge.
+pub fn rect(self: Reference) -> Rect {
+    let end = self.end ?? self.start
+    rect(pos(low(self.start.col), low(self.start.row)), pos(high(end.col, max_cols()), high(end.row, max_rows())))
+}
+
+// `None` once a relative coordinate leaves the sheet.
+fn shift_axis(a: Option[Axis], by: Int, max: Int) -> Option[Option[Axis]] {
+    match a {
+        Some(Axis { at, abs: false }) => if at + by >= 0 && at + by < max { Some(Some(Axis { at: at + by, abs: false })) } else { None },
+        other => Some(other),
+    }
+}
+
+fn shift_corner(c: Corner, dcol: Int, drow: Int) -> Option[Corner] {
+    Some(Corner { col: shift_axis(c.col, dcol, max_cols())?, row: shift_axis(c.row, drow, max_rows())? })
+}
+
+// Moves the relative coordinates, as copying a formula does. `None` once any
+// leaves the sheet.
+pub fn shifted(self: Reference, dcol: Int, drow: Int) -> Option[Reference] {
+    let start = shift_corner(self.start, dcol, drow)?
+    match self.end {
+        Some(c) => Some(Reference { start, end: Some(shift_corner(c, dcol, drow)?) }),
+        None => Some(Reference { start, end: None }),
+    }
+}
+
+// Rows or columns inserted (`count > 0`) before `at`, or deleted (`count < 0`)
+// from `at` on.
+pub struct Splice {
+    pub cols: Bool,
+    pub at: Int,
+    pub count: Int,
+}
+
+// Where index `i` lands, or `None` if it was deleted.
+pub fn moved(self: Splice, i: Int) -> Option[Int] {
+    if i < self.at {
+        Some(i)
+    } else if self.count < 0 && i < self.at - self.count {
+        None
+    } else {
+        Some(i + self.count)
+    }
+}
+
+pub fn moved_pos(self: Splice, p: Pos) -> Option[Pos] {
+    if self.cols {
+        Some(pos(self.moved(p.col)?, p.row))
+    } else {
+        Some(pos(p.col, self.moved(p.row)?))
+    }
+}
+
+fn pick(self: Splice, c: Corner) -> Option[Axis] {
+    if self.cols { c.col } else { c.row }
+}
+
+fn place(self: Splice, c: Corner, at: Int) -> Corner {
+    if self.cols {
+        { c with col: c.col.map(|a| Axis { at, abs: a.abs }) }
+    } else {
+        { c with row: c.row.map(|a| Axis { at, abs: a.abs }) }
+    }
+}
+
+// Follows the cells it names as rows or columns are inserted or deleted.
+// `None` when every cell it named is gone.
+pub fn spliced(self: Reference, edit: Splice) -> Option[Reference] {
+    let Some(a) = edit.pick(self.start) else { return Some(self) }
+    let Some(end) = self.end else {
+        return edit.moved(a.at).map(|at| Reference { start: edit.place(self.start, at), end: None })
+    }
+    let Some(b) = edit.pick(end) else { return Some(self) }
+    let mut lo = a.at.min(b.at)
+    let mut hi = a.at.max(b.at)
+    if edit.count >= 0 {
+        lo = edit.moved(lo)?
+        hi = edit.moved(hi)?
+    } else {
+        if lo >= edit.at && hi < edit.at - edit.count { return None }
+        lo = edit.moved(lo) ?? edit.at
+        hi = edit.moved(hi) ?? (edit.at - 1)
+    }
+    let (s, e) = if a.at <= b.at { (lo, hi) } else { (hi, lo) }
+    Some(Reference { start: edit.place(self.start, s), end: Some(edit.place(end, e)) })
+}
+
+pub fn name(self: Corner) -> Str {
+    let col = match self.col {
+        Some(c) => (if c.abs { "$" } else { "" }) + col_name(c.at),
+        None => "",
+    }
+    match self.row {
+        Some(r) => "{col}{if r.abs { "$" } else { "" }}{r.at + 1}",
+        None => col,
+    }
+}
+
+pub fn name(self: Reference) -> Str {
+    match self.end {
+        Some(end) => "{self.start.name()}:{end.name()}",
+        None => self.start.name(),
+    }
+}

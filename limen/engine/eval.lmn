@@ -1,0 +1,152 @@
+// Evaluates one formula against already computed cells, and works out how its
+// result reads.
+use functions
+use maths
+use parse
+use refs
+use run
+use value
+
+pub fn eval(mut env: run.Run, e: parse.Expr) -> value.Value {
+    match try_eval(mut env, e) {
+        Ok(v) => v,
+        Err(kind) => value.Fault(kind),
+    }
+}
+
+pub fn arg(mut env: run.Run, e: parse.Expr) -> run.Arg {
+    match e {
+        Missing => run.Nothing,
+        ERef(r) => run.Many(r.rect()),
+        _ => run.One(eval(mut env, e)),
+    }
+}
+
+fn try_eval(mut env: run.Run, e: parse.Expr) -> value.Res[value.Value] {
+    Ok(match e {
+        ENum(n) => value.Num(n),
+        EStr(s) => value.Words(s),
+        EBool(b) => value.Truth(b),
+        EErr(kind) => value.Fault(kind),
+        Missing => value.Empty,
+        ERef(r) => {
+            let cells = r.rect()
+            if cells.is_single() { env.get(cells.min) } else { value.Fault(value.WrongType) }
+        },
+        Neg(a) => value.num(-eval(mut env, a).as_num()?),
+        Plus(a) => eval(mut env, a),
+        Hundredth(a) => value.num(eval(mut env, a).as_num()? / 100.0),
+        Binary(op, a, b) => {
+            let left = eval(mut env, a)
+            binary(op, left, eval(mut env, b))?
+        },
+        Call(name, args) => functions.call(mut env, name, args)?,
+    })
+}
+
+fn binary(op: parse.Op, a: value.Value, b: value.Value) -> value.Res[value.Value] {
+    if let Fault(kind) = a { return Err(kind) }
+    if let Fault(kind) = b { return Err(kind) }
+    Ok(match op {
+        Add => value.num(a.as_num()? + b.as_num()?),
+        Sub => value.num(a.as_num()? - b.as_num()?),
+        Mul => value.num(a.as_num()? * b.as_num()?),
+        Div => {
+            let d = b.as_num()?
+            let n = a.as_num()?
+            if d == 0.0 { return Err(value.Div0) }
+            value.num(n / d)
+        },
+        Pow => value.num(maths.pow(a.as_num()?, b.as_num()?)),
+        Concat => value.Words(a.as_text()? + b.as_text()?),
+        Eq => value.Truth(a.compare(b) == 0),
+        Ne => value.Truth(a.compare(b) != 0),
+        Lt => value.Truth(a.compare(b) < 0),
+        Le => value.Truth(a.compare(b) <= 0),
+        Gt => value.Truth(a.compare(b) > 0),
+        Ge => value.Truth(a.compare(b) >= 0),
+    })
+}
+
+fn either(a: value.Format, b: value.Format) -> value.Format {
+    if a == value.Auto { b } else { a }
+}
+
+// The format a formula's result takes from the cells it reads: a sum of dollars
+// is dollars.
+pub fn format_of(env: run.Run, e: parse.Expr) -> value.Format {
+    let found = match e {
+        ERef(r) => range_format(env, r.rect()),
+        Neg(a) | Plus(a) => format_of(env, a),
+        Hundredth(_) => value.Percent,
+        Binary(op, x, y) => {
+            let a = format_of(env, x)
+            let b = format_of(env, y)
+            match op {
+                Sub if a == value.Date && b == value.Date => value.Auto,
+                Add | Sub => either(a, b),
+                Mul if a == value.Currency || b == value.Currency => value.Currency,
+                Mul if a == value.Percent => b,
+                Mul if b == value.Percent => a,
+                Mul => either(a, b),
+                Div if a == b => value.Auto,
+                Div | Pow => a,
+                _ => value.Auto,
+            }
+        },
+        Call(name, args) => call_format(env, name, args),
+        _ => value.Auto,
+    }
+    if found == value.Text { value.Auto } else { found }
+}
+
+// The first format of arguments `from` up to `to`.
+fn first_format(env: run.Run, args: List[parse.Expr], from: Int, to: Int) -> value.Format {
+    for a in args.take(to).skip(from) {
+        let f = format_of(env, a)
+        if f != value.Auto { return f }
+    }
+    value.Auto
+}
+
+fn call_format(env: run.Run, name: Str, args: List[parse.Expr]) -> value.Format {
+    match name {
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "MEDIAN" | "MODE" | "IFERROR" | "IFNA" => first_format(env, args, 0, args.len()),
+        "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "CEILING" | "FLOOR" | "INT" | "TRUNC" | "ABS" | "LARGE" | "SMALL" | "STDEV" | "SUMIFS" | "AVERAGEIFS" | "MINIFS" | "MAXIFS" | "INDEX" => first_format(env, args, 0, 1),
+        "SUMIF" | "AVERAGEIF" => first_format(env, args, if args.len() > 2 { 2 } else { 0 }, args.len()),
+        "SUMPRODUCT" => if args.any(|a| format_of(env, a) == value.Currency) { value.Currency } else { value.Auto },
+        "IF" => first_format(env, args, 1, 3),
+        "CHOOSE" | "IFS" => first_format(env, args, 1, 2),
+        "XLOOKUP" => first_format(env, args, 2, 3),
+        "VLOOKUP" => match (args.get(1), args.get(2)) {
+            (Some(ERef(r)), Some(ENum(n))) if n >= 1.0 && n < 1000.0 => {
+                let cells = r.rect()
+                let col = cells.min.col + n.to_int() - 1
+                range_format(env, refs.rect(refs.pos(col, cells.min.row), refs.pos(col, cells.max.row)))
+            },
+            _ => value.Auto,
+        },
+        "TODAY" | "NOW" | "DATE" | "EDATE" | "EOMONTH" => value.Date,
+        "PMT" | "FV" | "PV" | "NPV" => value.Currency,
+        _ => value.Auto,
+    }
+}
+
+// The first format found near the top of a range, which is enough for a column
+// of like values.
+fn range_format(env: run.Run, r: refs.Rect) -> value.Format {
+    let mut seen = 0
+    for c in r.min.col..<(r.max.col + 1).min(env.values.cols.len()) {
+        let column = env.values.cols[c]
+        let mut i = column.from_row(r.min.row)
+        while i < column.rows.len() && column.rows[i] <= r.max.row {
+            let cell = column.vals[i]
+            i = i + 1
+            if cell.value.is_empty() { continue }
+            if let Num(_) = cell.value && cell.format != value.Auto { return cell.format }
+            seen = seen + 1
+            if seen == 8 { return value.Auto }
+        }
+    }
+    value.Auto
+}

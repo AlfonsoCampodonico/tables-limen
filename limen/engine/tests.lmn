@@ -1,0 +1,347 @@
+// The engine's tests, the Rust version's cases among them.
+use cellmap
+use catalog
+use date
+use delimited
+use parse
+use refs
+use sheet
+use value
+
+// Noon on Monday, 21 December 2026.
+fn now() -> Float { date.serial(2026, 12, 21) + 0.5 }
+
+fn rect(a1: Str) -> refs.Rect { parse.references("=" + a1)[0].0.rect() }
+
+fn pos(a1: Str) -> refs.Pos { rect(a1).min }
+
+fn filled(cells: List[(Str, Str)]) -> sheet.Sheet {
+    let mut s = sheet.new()
+    for (p, input) in cells { s.enter(pos(p), input) }
+    s
+}
+
+fn calc(s: sheet.Sheet) -> sheet.Calc {
+    let mut c = sheet.no_calc()
+    c.run(s, now())
+    c
+}
+
+fn shown(s: sheet.Sheet, p: Str) -> Str { calc(s).display(s, pos(p)) }
+
+// What a formula shows on its own, or beside a small table of data.
+fn show(formula: Str) -> Str {
+    shown(filled([("A1", "Fruit"), ("B1", "Qty"), ("C1", "Price"), ("A2", "Apple"), ("B2", "3"), ("C2", "1.5"), ("A3", "Pear"), ("B3", "10"), ("C3", "2"), ("A4", "Apricot"), ("B4", "7"), ("C4", "0.25"), ("A5", "Plum"), ("C5", "4"), ("Z1", formula)]), "Z1")
+}
+
+fn check(cases: List[(Str, Str)]) {
+    // (formula, expected, got)
+    assert_eq(cases.map(|c| (c.0, c.1, show(c.0))).filter(|c| c.1 != c.2), [])
+}
+
+test "spark keeps the numbers and reads as blocks in text" {
+    check([
+        ("=SPARK(B1:B5)", "▁█▅"),
+        ("=SPARK(A1:A5)", ""),
+        ("=SPARK(2,2)", "▅▅"),
+        ("=SPARK(B2:C2,1/0)", "#DIV/0!"),
+        ("=SPARK(B2:B4)+1", "#VALUE!"),
+        ("=IF(B2>1,SPARK(C2:C4),0)", "▆█▁"),
+    ])
+}
+
+test "operators follow spreadsheet precedence" {
+    check([
+        ("=1+2*3", "7"),
+        ("=(1+2)*3", "9"),
+        ("=-2^2", "4"),
+        ("=2^3^2", "64"),
+        ("=2^-1", "0.5"),
+        ("=10-4-3", "3"),
+        ("=50%*8", "4"),
+        ("=1+2&3+4", "37"),
+        ("=1&2=\"12\"", "TRUE"),
+        ("=0.1+0.2=0.3", "TRUE"),
+        ("=0.1+0.2", "0.3"),
+        ("=\"a\"=\"A\"", "TRUE"),
+        ("=\"say \"\"hi\"\"\"", "say \"hi\""),
+        ("=1/3", "0.3333333333"),
+        ("=B2<>B3", "TRUE"),
+        ("=\"5\"+1", "6"),
+    ])
+}
+
+test "errors name what went wrong" {
+    check([
+        ("=1/0", "#DIV/0!"),
+        ("=A2+1", "#VALUE!"),
+        ("=NOPE(1)", "#NAME?"),
+        ("=nope", "#NAME?"),
+        ("=SQRT(-1)", "#NUM!"),
+        ("=1+", "#ERROR!"),
+        ("=SUM(1,2", "#ERROR!"),
+        ("=SUM(1/0,2)", "#DIV/0!"),
+        ("=IFERROR(1/0,\"none\")", "none"),
+        ("=VLOOKUP(\"Kiwi\",A2:C5,2,FALSE)", "#N/A"),
+        ("=VLOOKUP(\"Pear\",A2:C5,4,FALSE)", "#REF!"),
+        ("=AVERAGE(D1:D9)", "#DIV/0!"),
+    ])
+}
+
+test "functions match known results" {
+    check([
+        ("=SUM(B2:B5)", "20"),
+        ("=SUM(B:B)", "20"),
+        ("=sum(b2:b4, 5)", "25"),
+        ("=AVERAGE(B2:B5)", "6.666666667"),
+        ("=COUNT(A1:C5)", "7"),
+        ("=COUNTA(A1:C5)", "14"),
+        ("=COUNTBLANK(A1:C5)", "1"),
+        ("=MEDIAN(C2:C5)", "1.75"),
+        ("=MODE(1,2,2,3,3)", "2"),
+        ("=STDEV(2,4,4,4,5,5,7,9)", "2.138089935"),
+        ("=LARGE(C2:C5,2)", "2"),
+        ("=SMALL(C2:C5,2)", "1.5"),
+        ("=RANK(7,B2:B5)", "2"),
+        ("=SUMPRODUCT(B2:B5,C2:C5)", "26.25"),
+        ("=COUNTIF(A2:A5,\"ap*\")", "2"),
+        ("=COUNTIF(B2:B5,\">=7\")", "2"),
+        ("=COUNTIF(B2:B5,\"\")", "1"),
+        ("=SUMIF(A2:A5,\"Pear\",C2:C5)", "2"),
+        ("=SUMIF(B2:B5,\">3\")", "17"),
+        ("=SUMIFS(B2:B5,A2:A5,\"a*\",C2:C5,\"<1\")", "7"),
+        ("=AVERAGEIF(B2:B5,\">3\",C2:C5)", "1.125"),
+        ("=MAXIFS(C2:C5,B2:B5,\"<8\")", "1.5"),
+        ("=ROUND(1.005,2)", "1.01"),
+        ("=ROUND(-2.5,0)", "-3"),
+        ("=ROUND(1234.5,-2)", "1200"),
+        ("=ROUNDUP(3.141,2)", "3.15"),
+        ("=ROUNDDOWN(-3.149,2)", "-3.14"),
+        ("=ROUNDUP(1.1*3,1)", "3.3"),
+        ("=CEILING(7,5)", "10"),
+        ("=FLOOR(0.3,0.1)", "0.3"),
+        ("=INT(-1.5)", "-2"),
+        ("=MOD(-3,5)", "2"),
+        ("=LOG10(1000)", "3"),
+        ("=LOG(8,2)", "3"),
+        ("=IF(B2>2,\"yes\",\"no\")", "yes"),
+        ("=IF(B2>5,1)", "FALSE"),
+        ("=IF(TRUE,,2)", "0"),
+        ("=IFS(B2>5,\"a\",B2>1,\"b\")", "b"),
+        ("=SWITCH(B2,1,\"x\",3,\"y\",\"z\")", "y"),
+        ("=AND(B2>1,B3>1)", "TRUE"),
+        ("=OR(B2>5,NOT(TRUE))", "FALSE"),
+        ("=ISBLANK(B5)", "TRUE"),
+        ("=VLOOKUP(\"pear\",A2:C5,3,FALSE)", "2"),
+        ("=HLOOKUP(\"Qty\",A1:C5,3,FALSE)", "10"),
+        ("=XLOOKUP(\"Plum\",A2:A5,C2:C5)", "4"),
+        ("=XLOOKUP(\"Kiwi\",A2:A5,C2:C5,\"?\")", "?"),
+        ("=INDEX(A2:C5,2,3)", "2"),
+        ("=INDEX(C2:C5,MATCH(\"Apricot\",A2:A5,0))", "0.25"),
+        ("=CHOOSE(2,\"a\",\"b\")", "b"),
+        ("=ROW(B7)", "7"),
+        ("=COLUMN()", "26"),
+        ("=ROWS(A2:C5)*COLUMNS(A2:C5)", "12"),
+        ("=CONCAT(A2,\" \",B2)", "Apple 3"),
+        ("=TEXTJOIN(\", \",TRUE,A2:A5)", "Apple, Pear, Apricot, Plum"),
+        ("=LEFT(A2,2)&RIGHT(A2,1)", "Ape"),
+        ("=MID(\"abcdef\",2,3)", "bcd"),
+        ("=LEN(\"café\")", "4"),
+        ("=PROPER(\"o'neil and SONS\")", "O'Neil And Sons"),
+        ("=TRIM(\"  a   b \")", "a b"),
+        ("=SUBSTITUTE(\"a-b-c\",\"-\",\"+\")", "a+b+c"),
+        ("=FIND(\"P\",\"apPle\")", "3"),
+        ("=SEARCH(\"P\",\"apPle\",3)", "3"),
+        ("=TEXT(1234.5,\"$#,##0.00\")", "$1,234.50"),
+        ("=TEXT(0.256,\"0.0%\")", "25.6%"),
+        ("=TEXT(7,\"000\")", "007"),
+        ("=TEXT(DATE(2026,3,9),\"dddd, mmmm d, yyyy\")", "Monday, March 9, 2026"),
+        ("=REPT(\"ab\",3)", "ababab"),
+        ("=REPT(\"ab\",99999999)", "#VALUE!"),
+    ])
+}
+
+test "dates are serial numbers" {
+    check([
+        ("=TODAY()", "Dec 21, 2026"),
+        ("=NOW()", "Dec 21, 2026 12:00 PM"),
+        ("=DATE(2024,2,29)", "Feb 29, 2024"),
+        ("=DATE(2025,14,1)", "Feb 1, 2026"),
+        ("=EDATE(DATE(2024,1,31),1)", "Feb 29, 2024"),
+        ("=EOMONTH(DATE(2023,1,15),1)", "Feb 28, 2023"),
+        ("=DATE(2026,12,25)-TODAY()", "4"),
+        ("=TODAY()+4", "Dec 25, 2026"),
+        ("=WEEKDAY(TODAY())", "2"),
+        ("=WEEKDAY(TODAY(),2)", "1"),
+        ("=NETWORKDAYS(DATE(2026,12,21),DATE(2027,1,3))", "10"),
+        ("=NETWORKDAYS(DATE(2026,12,19),DATE(2026,12,21))", "1"),
+        ("=YEAR(TODAY())*100+MONTH(TODAY())", "202612"),
+    ])
+}
+
+test "loan functions match published figures" {
+    check([
+        ("=PMT(6.5%/12,360,400000)", "-$2,528.27"),
+        ("=PMT(0,10,1000)", "-$100.00"),
+        ("=FV(5%,10,-100)", "$1,257.79"),
+        ("=PV(5%,10,-100)", "$772.17"),
+        ("=NPV(10%,-10000,3000,4200,6800)", "$1,188.44"),
+    ])
+}
+
+test "typed text becomes the value it looks like" {
+    for (input, want) in [
+        ("$1,200", "$1,200.00"),
+        ("-$5.5", "-$5.50"),
+        ("12.5%", "12.5%"),
+        ("1,234.5", "1,234.5"),
+        ("007", "7"),
+        ("'007", "007"),
+        ("1e3", "1000"),
+        ("true", "TRUE"),
+        ("2026-03-09", "Mar 9, 2026"),
+        ("3/9/26", "Mar 9, 2026"),
+        ("9 March 2026", "Mar 9, 2026"),
+        ("2026-02-30", "2026-02-30"),
+        ("1,2", "1,2"),
+        ("inf", "inf"),
+        ("555-1234", "555-1234"),
+        ("12345678901", "12345678901"),
+    ] {
+        assert_eq((input, shown(filled([("A1", input)]), "A1")), (input, want))
+    }
+    let mut s = sheet.new()
+    s.restyle(rect("A1"), |st| { st with format: value.Percent })
+    s.enter(pos("A1"), "5")
+    assert_eq(shown(s, "A1"), "5%")
+    s.restyle(rect("B1"), |st| { st with format: value.Text })
+    s.enter(pos("B1"), "00501")
+    assert_eq(shown(s, "B1"), "00501")
+}
+
+test "every listed function is implemented" {
+    let names = catalog.all().map(|f| f.name)
+    assert_eq(names.sort(), names)
+    assert_eq(names.filter(|n| show("={n}(1,1,1)") == "#NAME?"), [])
+}
+
+test "a long run is thinned without losing its one spike or where it ends" {
+    let mut s = filled([("B1", "=SPARK(A:A)")])
+    for r in 0..<5000 {
+        s.enter(refs.pos(0, r), if r == 2503 { "90" } else if r == 4999 { "45" } else { "0" })
+    }
+    let value.Spark(ns) = calc(s).value(pos("B1")) else { panic("not a line") }
+    assert(ns.len() < 250 && ns.contains(90.0) && ns.last() == Some(45.0))
+}
+
+test "dates count from the serials Excel and Sheets agree on" {
+    assert_eq([date.serial(1900, 3, 1), date.serial(2024, 2, 29)], [61.0, 45351.0])
+}
+
+test "results take the format of what they total" {
+    let s = filled([("A1", "$10"), ("A2", "$30"), ("A3", "=SUM(A1:A2)"), ("A4", "=A3*10%"), ("A5", "=A1/A2"), ("A6", "=COUNT(A1:A2)"), ("B1", "2026-12-25"), ("B2", "=B1+7"), ("B3", "=B2-B1")])
+    assert_eq(["A3", "A4", "A5", "A6", "B2", "B3"].map(|p| shown(s, p)), ["$40.00", "$4.00", "0.3333333333", "2", "Jan 1, 2027", "7"])
+}
+
+test "circular formulas say so and others still compute" {
+    let s = filled([("A1", "=B1"), ("B1", "=C1+1"), ("C1", "=A1"), ("D1", "=D1"), ("E1", "=F1+G1"), ("F1", "=G1"), ("G1", "2")])
+    assert_eq(["A1", "B1", "C1", "D1", "E1"].map(|p| shown(s, p)), ["#CIRC!", "#CIRC!", "#CIRC!", "#CIRC!", "4"])
+}
+
+test "a very long chain of formulas computes" {
+    let mut s = sheet.new()
+    s.enter(refs.pos(0, 0), "1")
+    // Entered so that evaluation meets the far end first.
+    for r in 1..<20_000 { s.enter(refs.pos(0, r), "=A{r}+1") }
+    s.enter(refs.pos(1, 0), "=A20000")
+    assert_eq(calc(s).value(refs.pos(1, 0)), value.Num(20000.0))
+    let deep = (0..<5000).map(|_| "(").join("") + "1" + (0..<5000).map(|_| ")").join("")
+    assert_eq(show("=" + deep), "#ERROR!")
+}
+
+test "copied formulas shift only relative references" {
+    let shift = |f: Str| parse.shift_input(f, 1, 2)
+    assert_eq(shift("=A1+$A1+A$1+$A$1"), "=B3+$A3+B$1+$A$1")
+    assert_eq(shift("=SUM(A1:B2, C:C, 3:3)"), "=SUM(B3:C4, D:D, 5:5)")
+    assert_eq(shift("=\"A1\"&LOG10(A1)"), "=\"A1\"&LOG10(B3)")
+    assert_eq(parse.shift_input("=A1+B5", -1, 0), "=#REF!+A5")
+}
+
+fn spliced(cols: Bool, at: Int, count: Int) -> sheet.Sheet {
+    let mut s = filled([("A1", "1"), ("A2", "2"), ("A3", "3"), ("A4", "4"), ("C1", "=SUM(A1:A4)"), ("C2", "=A3"), ("C3", "=SUM($A$2:A3)"), ("C4", "=SUM(A:A)")])
+    s.set_width(2, 200.0)
+    s.splice(refs.Splice { cols, at, count })
+    s
+}
+
+test "formulas follow inserted and deleted rows" {
+    let mut s = spliced(false, 1, 2)
+    assert_eq([s.input(pos("C1")), s.input(pos("C4")), shown(s, "C1")], ["=SUM(A1:A6)", "=A5", "10"])
+    s = spliced(false, 2, -1)
+    assert_eq(["C1", "C2", "C3"].map(|p| s.input(pos(p))), ["=SUM(A1:A3)", "=#REF!", "=SUM(A:A)"])
+    assert_eq(shown(s, "C1"), "7")
+    s = spliced(false, 1, -2)
+    assert_eq(s.input(pos("C1")), "=SUM(A1:A2)")
+    // a range losing its first rows starts at the cut
+    s = spliced(false, 0, -2)
+    assert_eq(s.input(pos("C1")), "=SUM($A$1:A1)")
+    s = spliced(true, 0, 1)
+    assert_eq(s.input(pos("D1")), "=SUM(B1:B4)")
+    assert_eq(s.width(3), 200.0)
+}
+
+test "sorting moves whole rows and leaves headers and totals" {
+    let mut s = filled([("A1", "Item"), ("B1", "Cost"), ("C1", "With tax"), ("A2", "Tent"), ("B2", "300"), ("C2", "=B2*2"), ("A3", "Stove"), ("B3", "45"), ("C3", "=B3*2"), ("A4", "Lamp"), ("B4", "120"), ("C4", "=B4*2"), ("A5", "Total"), ("B5", "=SUM(B2:B4)")])
+    s.header = true
+    let region = s.sort_region(pos("B3")) ?? panic("nothing to sort")
+    assert_eq(region, rect("A2:C4"))
+    s.sort(region, 1, false, calc(s).values)
+    let sorted = s
+    let col = |c: Str| (2..<6).map(|r| shown(sorted, "{c}{r}"))
+    assert_eq(col("A"), ["Stove", "Lamp", "Tent", "Total"])
+    assert_eq(col("B"), ["45", "120", "300", "465"])
+    assert_eq(col("C").take(3), ["90", "240", "600"])
+}
+
+fn dragged(cells: List[(Str, Str)], src: Str, dst: Str) -> Str {
+    let mut s = filled(cells)
+    s.fill(rect(src), rect(dst))
+    let c = calc(s)
+    let after = s
+    rect(dst).positions().map(|p| c.display(after, p)).join(" ")
+}
+
+test "filling continues sequences" {
+    assert_eq(dragged([("A1", "5")], "A1", "A1:A3"), "5 5 5")
+    assert_eq(dragged([("A1", "1"), ("A2", "3")], "A1:A2", "A1:A4"), "1 3 5 7")
+    assert_eq(dragged([("A3", "1"), ("A4", "3")], "A3:A4", "A1:A4"), "-3 -1 1 3")
+    assert_eq(dragged([("A1", "Week 9")], "A1", "A1:C1"), "Week 9 Week 10 Week 11")
+    assert_eq(dragged([("A1", "Nov")], "A1", "A1:C1"), "Nov Dec Jan")
+    assert_eq(dragged([("A1", "2026-12-31")], "A1", "A1:A2"), "Dec 31, 2026 Jan 1, 2027")
+    assert_eq(dragged([("A1", "x"), ("A2", "y")], "A1:A2", "A1:A5"), "x y x y x")
+    assert_eq(dragged([("A1", "2"), ("A2", "3"), ("B1", "=A1*10")], "B1", "B1:B2"), "20 30")
+}
+
+test "delimited text round trips" {
+    let rows = [["a", "b,\"c\""], ["line\nbreak", ""]]
+    assert_eq(delimited.read(delimited.write(rows, ","), ","), rows)
+    assert_eq(delimited.read("1\t2\r\n3\t4\r\n", "\t"), [["1", "2"], ["3", "4"]])
+    assert_eq(delimited.read("5\" pipe\tx", "\t"), [["5\" pipe", "x"]])
+}
+
+test "column names round trip" {
+    for (i, name) in [(0, "A"), (25, "Z"), (26, "AA"), (51, "AZ"), (52, "BA"), (701, "ZZ")] {
+        assert_eq(refs.col_name(i), name)
+        assert_eq(refs.col_index(name), Some(i))
+    }
+}
+
+test "a cell map keeps its cells in order" {
+    let mut m: cellmap.CellMap[Str] = cellmap.empty()
+    for r in [5, 1, 9, 3] { m.put(refs.pos(1, r), "{r}") }
+    m.put(refs.pos(1, 3), "three")
+    m.remove(refs.pos(1, 9))
+    assert_eq(m.entries().map(|e| (e.0.row, e.1)), [(1, "1"), (3, "three"), (5, "5")])
+    assert_eq(m.used(), (2, 6))
+    assert_eq(m.filled(rect("A3:C5")), [refs.pos(1, 3)])
+}

@@ -1,0 +1,4 @@
+[package]
+name = "tables"
+version = "0.1.0"
+description = "A spreadsheet: formulas, formats, CSV and an MCP server"

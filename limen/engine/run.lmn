@@ -1,0 +1,58 @@
+// What a formula can see while it is computed: the cells computed before it.
+use cellmap
+use refs
+use value
+
+// A cell's result and the format it shows in when the user hasn't chosen one.
+pub struct Computed {
+    pub value: value.Value,
+    pub format: value.Format,
+}
+
+pub type Values = cellmap.CellMap[Computed]
+
+pub struct Run {
+    pub values: Values,
+    // One past the last row and column holding anything, bounding `A:A`.
+    pub used: (Int, Int),
+    // The formula's own cell.
+    pub at: refs.Pos,
+    // The local date and time as a serial.
+    pub now: Float,
+    // What the next random number is made from.
+    pub seed: UInt64,
+}
+
+// A function argument: ranges stay ranges so functions can treat blanks and
+// text in them as spreadsheets do.
+pub enum Arg {
+    One(value.Value),
+    Many(refs.Rect),
+    Nothing,
+}
+
+pub fn get(self: Run, p: refs.Pos) -> value.Value { self.values.get(p)?.value ?? value.Empty }
+
+// The rect cut to the part of the sheet in use.
+pub fn clip(self: Run, r: refs.Rect) -> Option[refs.Rect] {
+    let (cols, rows) = self.used
+    if r.min.col < cols && r.min.row < rows {
+        Some(refs.Rect { min: r.min, max: refs.pos(r.max.col.min(cols - 1), r.max.row.min(rows - 1)) })
+    } else {
+        None
+    }
+}
+
+// The non-empty cells in a rect, column by column.
+pub fn filled(self: Run, r: refs.Rect) -> List[(refs.Pos, value.Value)] {
+    let mut out: List[(refs.Pos, value.Value)] = []
+    for c in r.min.col..<(r.max.col + 1).min(self.values.cols.len()) {
+        let column = self.values.cols[c]
+        let mut i = column.from_row(r.min.row)
+        while i < column.rows.len() && column.rows[i] <= r.max.row {
+            if !column.vals[i].value.is_empty() { out.push((refs.pos(c, column.rows[i]), column.vals[i].value)) }
+            i = i + 1
+        }
+    }
+    out
+}

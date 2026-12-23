@@ -1,0 +1,131 @@
+// Dates as spreadsheet serial numbers: whole days since 30 December 1899, time
+// as the fraction.
+use maths
+use words
+
+pub fn months() -> List[Str] {
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+}
+
+// Sunday first.
+fn days() -> List[Str] {
+    ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+}
+
+pub fn floor_div(a: Int, b: Int) -> Int {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+pub fn floor_mod(a: Int, b: Int) -> Int { a - floor_div(a, b) * b }
+
+// Serial of the Unix epoch.
+pub fn unix_epoch() -> Int { 25_569 }
+
+// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+// `days_from_civil`).
+fn days_from_civil(year: Int, m: Int, d: Int) -> Int {
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (m + (if m > 2 { -3 } else { 9 })) + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+// The serial of a date. Months and days past their end roll over, as `DATE`
+// allows.
+pub fn serial(y: Int, m: Int, d: Int) -> Float {
+    let year = y + floor_div(m - 1, 12)
+    (days_from_civil(year, floor_mod(m - 1, 12) + 1, 1) + d - 1 + unix_epoch()).to_float()
+}
+
+// `(year, month, day)` of a serial, or `None` outside years 1 to 9999.
+pub fn civil(serial: Float) -> Option[(Int, Int, Int)] {
+    if !(serial >= -693593.0 && serial < 2958466.0) { return None }
+    let z = maths.floor(serial).to_int() - unix_epoch() + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    Some((yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d))
+}
+
+pub fn days_in_month(y: Int, m: Int) -> Int { (serial(y, m + 1, 1) - serial(y, m, 1)).to_int() }
+
+// 0 is Sunday.
+pub fn weekday(serial: Float) -> Int { floor_mod(maths.floor(serial).to_int() - 1, 7) }
+
+// `Mar`
+pub fn month_name(m: Int) -> Str { months()[m - 1].slice(0, 3) }
+
+fn valid(y: Int, m: Int, d: Int) -> Option[Float] {
+    if y >= 1 && y <= 9999 && m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(y, m) { Some(serial(y, m, d)) } else { None }
+}
+
+// Up to four digits.
+fn digits(s: Str) -> Option[Int] {
+    if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| b >= 48 && b <= 57) { None } else { s.parse_int() }
+}
+
+fn month(w: Str) -> Option[Int] {
+    for (i, name) in months().with_index() {
+        if words.same_ascii(w, name) || words.same_ascii(w, name.slice(0, 3)) { return Some(i + 1) }
+    }
+    None
+}
+
+// Reads `2026-12-21`, `12/21/2026`, `12/21/26`, `Dec 21, 2026`, and
+// `21 Dec 2026`.
+pub fn parse(s: Str) -> Option[Float] {
+    if let [y, m, d] = s.split("-") && y.len() == 4 { return valid(digits(y)?, digits(m)?, digits(d)?) }
+    if let [m, d, y] = s.split("/") {
+        let n = digits(y)?
+        let year = if y.len() == 4 { n } else if y.len() != 2 { return None } else if n < 50 { 2000 + n } else { 1900 + n }
+        return valid(year, digits(m)?, digits(d)?)
+    }
+    let [a, b, year] = s.replace(",", " ").split(" ").filter(|w| w != "") else { return None }
+    if year.len() != 4 { return None }
+    let y = digits(year)?
+    match (month(a), month(b)) {
+        (Some(m), None) => valid(y, m, digits(b)?),
+        (None, Some(m)) => valid(y, m, digits(a)?),
+        _ => None,
+    }
+}
+
+// `Dec 21, 2026`, with the time when the serial has one.
+pub fn display(serial: Float) -> Option[Str] {
+    let (y, m, d) = civil(serial)?
+    let day = "{month_name(m)} {d}, {y}"
+    let minutes = maths.floor(maths.rem(serial, 1.0) * 1440.0).to_int()
+    if minutes == 0 { return Some(day) }
+    let h = minutes / 60
+    Some("{day} {(h + 11) % 12 + 1}:{minutes % 60:02} {if h < 12 { "AM" } else { "PM" }}")
+}
+
+// Formats with a `TEXT` date pattern: `yyyy`, `yy`, `mmmm`, `mmm`, `mm`, `m`,
+// `dddd`, `ddd`, `dd`, `d`.
+pub fn pattern(serial: Float, pat: Str) -> Option[Str] {
+    let (y, m, d) = civil(serial)?
+    let mut out = ""
+    for run in pat.chars().chunk_by(|c| c.to_lower()) {
+        out = out + match (run[0].to_lower(), run.len()) {
+            ("y", 1 | 2) => "{floor_mod(y, 100):02}",
+            ("y", _) => "{y:04}",
+            ("m", 1) => "{m}",
+            ("m", 2) => "{m:02}",
+            ("m", 3) => month_name(m),
+            ("m", _) => months()[m - 1],
+            ("d", 1) => "{d}",
+            ("d", 2) => "{d:02}",
+            ("d", 3) => days()[weekday(serial)].slice(0, 3),
+            ("d", _) => days()[weekday(serial)],
+            _ => run.join(""),
+        }
+    }
+    Some(out)
+}

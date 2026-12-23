@@ -1,0 +1,503 @@
+// A sheet's contents, and the edits people make to them.
+//
+// Copying a `Sheet` is cheap, and a change to the copy copies only the columns
+// it touches, so undo keeps whole sheets instead of inverse operations.
+use list
+use cellmap
+use date
+use eval
+use maths
+use parse
+use refs
+use run
+use tint
+use value
+use words
+
+pub enum HAlign {
+    Left,
+    Center,
+    Right,
+}
+
+pub struct Style {
+    pub bold: Bool,
+    pub italic: Bool,
+    pub align: Option[HAlign],
+    pub color: Option[tint.Tint],
+    pub fill: Option[tint.Tint],
+    pub format: value.Format,
+    pub decimals: Option[Int],
+}
+
+pub fn plain() -> Style {
+    Style { bold: false, italic: false, align: None, color: None, fill: None, format: value.Auto, decimals: None }
+}
+
+// A style as it is saved: only what differs from a plain cell.
+pub struct SavedStyle {
+    pub bold: Option[Bool],
+    pub italic: Option[Bool],
+    pub align: Option[HAlign],
+    pub color: Option[tint.Tint],
+    pub fill: Option[tint.Tint],
+    pub format: Option[value.Format],
+    pub decimals: Option[Int],
+}
+
+@encode
+pub fn saved_style(s: Style) -> SavedStyle {
+    SavedStyle {
+        bold: if s.bold { Some(true) } else { None },
+        italic: if s.italic { Some(true) } else { None },
+        align: s.align,
+        color: s.color,
+        fill: s.fill,
+        format: if s.format == value.Auto { None } else { Some(s.format) },
+        decimals: s.decimals,
+    }
+}
+
+@decode
+pub fn read_style(s: SavedStyle) -> Result[Style, Str] {
+    Ok(Style {
+        bold: s.bold ?? false,
+        italic: s.italic ?? false,
+        align: s.align,
+        color: s.color,
+        fill: s.fill,
+        format: s.format ?? value.Auto,
+        decimals: s.decimals,
+    })
+}
+
+pub struct Cell {
+    pub input: Str,
+    pub style: Style,
+}
+
+pub fn blank() -> Cell { Cell { input: "", style: plain() } }
+
+fn is_blank(self: Cell) -> Bool { self.input.is_empty() && self.style == plain() }
+
+pub fn is_formula(self: Cell) -> Bool {
+    self.input.starts_with("=") && self.input.len() > 1 && self.style.format != value.Text
+}
+
+pub fn default_width() -> Float { 104.0 }
+
+fn start_cols() -> Int { 26 }
+
+fn start_rows() -> Int { 200 }
+
+pub struct Sheet {
+    pub cells: cellmap.CellMap[Cell],
+    pub widths: Map[Int, Float],
+    // The first row stays in view while the rest scrolls, and sorting leaves
+    // it alone.
+    pub header: Bool,
+    pub cols: Int,
+    pub rows: Int,
+}
+
+pub fn new() -> Sheet {
+    Sheet { cells: cellmap.empty(), widths: map(), header: false, cols: start_cols(), rows: start_rows() }
+}
+
+pub fn cell(self: Sheet, p: refs.Pos) -> Cell { self.cells.get(p) ?? blank() }
+
+pub fn input(self: Sheet, p: refs.Pos) -> Str { self.cells.get(p)?.input ?? "" }
+
+pub fn style(self: Sheet, p: refs.Pos) -> Style { self.cells.get(p)?.style ?? plain() }
+
+pub fn width(self: Sheet, col: Int) -> Float { self.widths.get(col) ?? default_width() }
+
+pub fn set_width(mut self: Sheet, col: Int, width: Float) {
+    self.widths[col] = maths.round(if width < 32.0 { 32.0 } else if width > 800.0 { 800.0 } else { width })
+}
+
+// One past the last column and row that hold anything.
+pub fn used(self: Sheet) -> (Int, Int) { self.cells.used() }
+
+// Room to keep going past the last thing entered.
+fn grow(mut self: Sheet) {
+    let (cols, rows) = self.used()
+    self.cols = self.cols.max(cols + 4).min(refs.max_cols())
+    self.rows = self.rows.max(rows + 50).min(refs.max_rows())
+}
+
+pub fn put(mut self: Sheet, p: refs.Pos, cell: Cell) {
+    if p.col >= refs.max_cols() || p.row >= refs.max_rows() { return }
+    if cell.is_blank() { self.cells.remove(p) } else { self.cells.put(p, cell) }
+    if p.col + 1 >= self.cols || p.row + 1 >= self.rows { self.grow() }
+}
+
+// Enters text as if typed: `$5` and `10%` also set how the cell shows its
+// number.
+pub fn enter(mut self: Sheet, p: refs.Pos, typed: Str) {
+    let mut cell = self.cell(p)
+    let mut input = typed
+    if cell.style.format != value.Text && !input.starts_with("=") {
+        let (v, format) = value.read(input)
+        if cell.style.format == value.Percent && format == value.Auto && v.rank() == 0 { input = input + "%" }
+        if cell.style.format == value.Auto || format == value.Date { cell.style.format = format }
+    }
+    cell.input = input
+    self.put(p, cell)
+}
+
+pub fn clear(mut self: Sheet, r: refs.Rect) {
+    for p in self.filled(r) { self.put(p, Cell { input: "", style: self.style(p) }) }
+}
+
+// Positions in a rect that hold a cell.
+pub fn filled(self: Sheet, r: refs.Rect) -> List[refs.Pos] { self.cells.filled(r) }
+
+// Changes the style of every cell in a rect. A rect running to the sheet's edge
+// stops at the part in use, so colouring a column doesn't create a cell in
+// every row.
+pub fn restyle(mut self: Sheet, r: refs.Rect, f: fn(Style) -> Style) {
+    for p in self.trim(r).positions() {
+        let cell = self.cell(p)
+        self.put(p, Cell { input: cell.input, style: f(cell.style) })
+    }
+}
+
+// Whole-column and whole-row selections cut to the part in use.
+pub fn trim(self: Sheet, r: refs.Rect) -> refs.Rect {
+    let (cols, rows) = self.used()
+    let mut out = r
+    if r.min.row == 0 && r.max.row + 1 >= self.rows { out.max.row = rows.max(1) - 1 }
+    if r.min.col == 0 && r.max.col + 1 >= self.cols { out.max.col = cols.max(1) - 1 }
+    out
+}
+
+// Inserts or deletes whole rows or columns, and every formula follows the cells
+// it named.
+pub fn splice(mut self: Sheet, edit: refs.Splice) {
+    let mut cells: cellmap.CellMap[Cell] = cellmap.empty()
+    for (from, cell) in self.cells.entries() {
+        let Some(p) = edit.moved_pos(from) else { continue }
+        if p.col >= refs.max_cols() || p.row >= refs.max_rows() { continue }
+        cells.put(p, if cell.is_formula() { { cell with input: parse.splice_input(cell.input, edit) } } else { cell })
+    }
+    self.cells = cells
+    if edit.cols {
+        let mut widths: Map[Int, Float] = map()
+        for (c, w) in self.widths.entries() {
+            if let Some(to) = edit.moved(c) { widths[to] = w }
+        }
+        self.widths = widths
+        self.cols = (self.cols + edit.count).max(start_cols()).min(refs.max_cols())
+    } else {
+        self.rows = (self.rows + edit.count).max(start_rows()).min(refs.max_rows())
+    }
+    self.grow()
+}
+
+// Whether a cell's formula reads down several rows.
+fn is_total(self: Sheet, p: refs.Pos) -> Bool { parse.references(self.input(p)).any(|r| r.0.rect().rows() > 1) }
+
+// The part of a selection a sort reorders: its filled rows, without the header
+// or a total that closes them.
+pub fn sort_within(self: Sheet, selection: refs.Rect) -> Option[refs.Rect] {
+    let mut r = self.trim(selection)
+    if self.header && r.min.row == 0 { r.min.row = 1 }
+    r.max.row = self.filled(r).filter(|p| self.input(p) != "").map(|p| p.row).max()?
+    // In a column of running totals the row above has one too, and those rows
+    // do sort.
+    let last = r.max.row
+    if last > r.min.row && (r.min.col..<r.max.col + 1).any(|c| self.is_total(refs.pos(c, last)) && !self.is_total(refs.pos(c, last - 1))) {
+        r.max.row = last - 1
+    }
+    if r.max.row > r.min.row { Some(r) } else { None }
+}
+
+// The rows a sort by `at`'s column would reorder: the run of filled cells
+// around it, leaving out the header and any total beneath.
+pub fn sort_region(self: Sheet, at: refs.Pos) -> Option[refs.Rect] {
+    let first = if self.header { 1 } else { 0 }
+    let sortable = |row: Int| self.input(refs.pos(at.col, row)) != "" && !self.is_total(refs.pos(at.col, row))
+    if at.row < first || !sortable(at.row) { return None }
+    let mut lo = at.row
+    while lo > first && sortable(lo - 1) { lo = lo - 1 }
+    let mut hi = at.row
+    while sortable(hi + 1) { hi = hi + 1 }
+    if hi > lo { Some(refs.rect(refs.pos(0, lo), refs.pos(self.used().0 - 1, hi))) } else { None }
+}
+
+// Reorders the rows of `region` by one column. Empty cells always sort last.
+pub fn sort(mut self: Sheet, region: refs.Rect, col: Int, descending: Bool, values: run.Values) {
+    let rows = (region.min.row..<region.max.row + 1).map(|r| (r, values.get(refs.pos(col, r))?.value ?? value.Empty))
+    let order = list.sort_by(rows, |a, b| {
+        if a.1.is_empty() || b.1.is_empty() {
+            !a.1.is_empty() && b.1.is_empty()
+        } else if descending {
+            b.1.compare(a.1) < 0
+        } else {
+            a.1.compare(b.1) < 0
+        }
+    })
+    let old = self.cells
+    for (i, (from, _)) in order.with_index() {
+        let to = region.min.row + i
+        if from == to { continue }
+        for c in region.min.col..<region.max.col + 1 {
+            let cell = old.get(refs.pos(c, from)) ?? blank()
+            self.put(refs.pos(c, to), if cell.is_formula() { { cell with input: parse.shift_input(cell.input, 0, to - from) } } else { cell })
+        }
+    }
+}
+
+// Extends `src` over `dst` (which contains it) as dragging the fill handle does:
+// formulas shift, sequences continue, and anything else repeats.
+pub fn fill(mut self: Sheet, src: refs.Rect, dst: refs.Rect) {
+    let vertical = dst.min.col == src.min.col && dst.max.col == src.max.col
+    let place = |lane: Int, i: Int| if vertical { refs.pos(lane, i) } else { refs.pos(i, lane) }
+    let along = |r: refs.Rect| if vertical { (r.min.row, r.max.row) } else { (r.min.col, r.max.col) }
+    let (s0, s1) = along(src)
+    let (d0, d1) = along(dst)
+    let lanes = if vertical { src.min.col..<src.max.col + 1 } else { src.min.row..<src.max.row + 1 }
+    let n = s1 - s0 + 1
+    for lane in lanes {
+        let mut cells: List[Cell] = []
+        for i in s0..<s1 + 1 { cells.push(self.cell(place(lane, i))) }
+        let series = detect(cells)
+        for i in d0..<d1 + 1 {
+            if i >= s0 && i <= s1 { continue }
+            let offset = i - s0
+            let from = date.floor_mod(offset, n)
+            let mut cell = cells[from]
+            if cell.is_formula() {
+                let d = offset - from
+                cell.input = if vertical { parse.shift_input(cell.input, 0, d) } else { parse.shift_input(cell.input, d, 0) }
+            } else if let Some(s) = series {
+                cell.input = s.at(offset, cell.style.format)
+            }
+            self.put(place(lane, i), cell)
+        }
+    }
+}
+
+// A run the fill handle can continue.
+enum Series {
+    // Where it starts, and by how much it goes up.
+    Numbers(Float, Float),
+    // `Week 1`, `Week 2`, …: what is before the number, then the same.
+    Numbered(Str, Int, Int),
+    // Month and weekday names, at the length typed: the names, then the same.
+    Names(List[Str], Int, Int),
+}
+
+fn weekdays() -> List[Str] { ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] }
+
+// The step between whole numbers, when it is always the same.
+fn step_of(ns: List[Int]) -> Option[Int] {
+    if ns.len() == 1 { return Some(1) }
+    let step = ns[1] - ns[0]
+    if ns.windows(2).all(|w| w[1] - w[0] == step) { Some(step) } else { None }
+}
+
+fn detect(cells: List[Cell]) -> Option[Series] {
+    if cells.any(|c| c.is_formula() || c.style.format == value.Text) { return None }
+    let read = cells.map(|c| value.read(c.input))
+    if read.all(|r| r.0.rank() == 0) {
+        let ns = read.map(|r| r.0.as_num() ?? 0.0)
+        // One number repeats; one date counts on.
+        if ns.len() == 1 {
+            return if read[0].1 == value.Date { Some(Numbers(ns[0], 1.0)) } else { None }
+        }
+        let step = ns[1] - ns[0]
+        let slack = 1e-9 * (if step.abs() > 1.0 { step.abs() } else { 1.0 })
+        return if ns.windows(2).all(|w| (w[1] - w[0] - step).abs() < slack) { Some(Numbers(ns[0], step)) } else { None }
+    }
+    for full in [date.months(), weekdays()] {
+        for names in [full, full.map(|n| n.slice(0, 3))] {
+            let at = cells.flat_map(|c| names.with_index().filter(|n| words.same_ascii(n.1, c.input)).map(|n| n.0))
+            if at.len() == cells.len() {
+                if let Some(step) = step_of(at) { return Some(Names(names, at[0], step)) }
+            }
+        }
+    }
+    let mut prefix: Option[Str] = None
+    let mut ns: List[Int] = []
+    for c in cells {
+        let b = c.input.to_bytes()
+        let mut cut = b.len()
+        while cut > 0 && b[cut - 1] >= 48 && b[cut - 1] <= 57 { cut = cut - 1 }
+        if cut == 0 || cut == b.len() || b.len() - cut > 9 { return None }
+        let before = c.input.slice(0, cut)
+        if (prefix ?? before) != before { return None }
+        prefix = Some(before)
+        ns.push(c.input.slice(cut, b.len()).parse_int()?)
+    }
+    Some(Numbered(prefix?, ns[0], step_of(ns)?))
+}
+
+fn at(self: Series, i: Int, format: value.Format) -> Str {
+    match self {
+        Numbers(start, step) => {
+            let n = start + step * i.to_float()
+            match format {
+                Date => date.display(n) ?? value.general(n, 15),
+                Percent => "{value.general(n * 100.0, 12)}%",
+                _ => value.general(n, 12),
+            }
+        },
+        Numbered(prefix, start, step) => "{prefix}{(start + step * i).max(0)}",
+        Names(names, start, step) => names[date.floor_mod(start + step * i, names.len())],
+    }
+}
+
+struct Formula {
+    expr: parse.Expr,
+    reads: List[refs.Rect],
+}
+
+fn formula(input: Str) -> Formula {
+    let expr = match parse.parse(input.slice(1, input.len())) {
+        Ok(e) => e,
+        Err(kind) => parse.EErr(kind),
+    }
+    Formula { expr, reads: expr.reads() }
+}
+
+// A sheet's values, and the formulas parsed on the way.
+pub struct Calc {
+    pub values: run.Values,
+    parsed: Map[Str, Formula],
+    seed: UInt64,
+}
+
+pub fn no_calc() -> Calc { Calc { values: cellmap.empty(), parsed: map(), seed: 1 } }
+
+// A formula's cell, its place among the values, and what it says.
+struct Job {
+    at: refs.Pos,
+    slot: Int,
+    formula: Formula,
+}
+
+pub fn value(self: Calc, p: refs.Pos) -> value.Value { self.values.get(p)?.value ?? value.Empty }
+
+// Recomputes everything. `now` is the local date and time as a serial.
+//
+// Formulas run after the ones they read, off a list rather than by recursion: a
+// column of ten thousand running totals is ten thousand deep.
+pub fn run(mut self: Calc, sheet: Sheet, now: Float) {
+    self.seed = (self.seed + (now * 1e6).to_int().to_uint64()) * 0x1E3779B97F4A7C15 | 1
+    let old = self.parsed
+    self.parsed = map()
+    let mut jobs: List[Job] = []
+    let mut index: cellmap.CellMap[Int] = cellmap.empty()
+    self.values = cellmap.empty()
+    // Every filled cell has its place from the start, empty until it is known.
+    for (c, column) in sheet.cells.cols.with_index() {
+        let mut slot = 0
+        for i in 0..<column.rows.len() {
+            let cell = column.vals[i]
+            if cell.input == "" { continue }
+            let p = refs.pos(c, column.rows[i])
+            let format = cell.style.format
+            if cell.is_formula() {
+                if !self.parsed.contains(cell.input) { self.parsed[cell.input] = old.get(cell.input) ?? formula(cell.input) }
+                index.put(p, jobs.len())
+                jobs.push(Job { at: p, slot, formula: self.parsed[cell.input] })
+                self.values.put(p, run.Computed { value: value.Empty, format })
+            } else {
+                self.values.put(p, run.Computed { value: if format == value.Text { value.Words(cell.input) } else { value.read(cell.input).0 }, format })
+            }
+            slot = slot + 1
+        }
+    }
+    let used = sheet.used()
+    // 0 for a formula not looked at, 1 while what it reads is computed, 2 done
+    let mut marks = jobs.map(|_| 0)
+    let mut stack: List[Int] = []
+    for root in 0..<jobs.len() {
+        stack.push(root)
+        while let Some(j) = stack.last() {
+            if marks[j] == 2 {
+                let _ = stack.pop()
+                continue
+            }
+            if marks[j] == 0 {
+                marks[j] = 1
+                let depth = stack.len()
+                let mut circular = false
+                for r in jobs[j].formula.reads {
+                    for c in r.min.col..<(r.max.col + 1).min(index.cols.len()) {
+                        let mut i = index.cols[c].from_row(r.min.row)
+                        while i < index.cols[c].rows.len() && index.cols[c].rows[i] <= r.max.row {
+                            let q = index.cols[c].vals[i]
+                            if marks[q] == 1 { circular = true }
+                            if marks[q] == 0 { stack.push(q) }
+                            i = i + 1
+                        }
+                    }
+                }
+                if circular {
+                    stack.truncate(depth - 1)
+                    self.finish(jobs[j], value.Fault(value.Circular), value.Auto)
+                    marks[j] = 2
+                    continue
+                }
+                if stack.len() > depth { continue }
+            }
+            let (v, format, seed) = compute(self.values, used, jobs[j], now, self.seed)
+            self.seed = seed
+            self.finish(jobs[j], v, format)
+            marks[j] = 2
+            let _ = stack.pop()
+        }
+    }
+}
+
+fn compute(values: run.Values, used: (Int, Int), job: Job, now: Float, seed: UInt64) -> (value.Value, value.Format, UInt64) {
+    let mut env = run.Run { values, used, at: job.at, now, seed }
+    let v = eval.eval(mut env, job.formula.expr)
+    let format = eval.format_of(env, job.formula.expr)
+    (if v.is_empty() { value.Num(0.0) } else { v }, format, env.seed)
+}
+
+fn finish(mut self: Calc, job: Job, v: value.Value, inferred: value.Format) {
+    let c = job.at.col
+    self.values.cols[c].vals[job.slot].value = v
+    if self.values.cols[c].vals[job.slot].format == value.Auto { self.values.cols[c].vals[job.slot].format = inferred }
+}
+
+// What a cell shows.
+pub fn display(self: Calc, sheet: Sheet, p: refs.Pos) -> Str {
+    match self.values.get(p) {
+        Some(c) => value.display(c.value, c.format, sheet.style(p).decimals),
+        None => "",
+    }
+}
+
+// Totals of a selection.
+pub struct Summary {
+    pub sum: Float,
+    pub numbers: Int,
+    pub filled: Int,
+    pub format: value.Format,
+}
+
+pub fn summary(self: Calc, r: refs.Rect) -> Summary {
+    let mut s = Summary { sum: 0.0, numbers: 0, filled: 0, format: value.Auto }
+    for c in r.min.col..<(r.max.col + 1).min(self.values.cols.len()) {
+        let column = self.values.cols[c]
+        let mut i = column.from_row(r.min.row)
+        while i < column.rows.len() && column.rows[i] <= r.max.row {
+            let v = column.vals[i]
+            i = i + 1
+            if v.value.is_empty() { continue }
+            s.filled = s.filled + 1
+            if let Num(n) = v.value {
+                s.sum = s.sum + n
+                s.numbers = s.numbers + 1
+                if s.format == value.Auto { s.format = v.format }
+            }
+        }
+    }
+    s
+}
