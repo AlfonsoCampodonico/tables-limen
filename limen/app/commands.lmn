@@ -82,11 +82,13 @@ pub fn key(mut a: state.App, name: Str, mods: Mods) {
         if mods.command { jump(mut a, by, mods.shift) } else { go(mut a, by, mods.shift) }
         return
     }
-    let page = (grid.most((a.view.height - grid.head_h()) / grid.row_h(), 2.0)).to_int() - 1
+    let page = grid.most((a.view.height - grid.head_h()) / grid.row_h(), 2.0).to_int() - 1
     match name {
         "Enter" | "F2" => edit.begin(mut a, state.InCell, None),
         "Tab" => next_col(mut a, mods.shift),
-        "Backspace" | "Delete" => { let _ = command(mut a, "clear") },
+        "Backspace" | "Delete" => {
+            let _ = command(mut a, "clear")
+        },
         "PageDown" => go(mut a, (0, page), mods.shift),
         "PageUp" => go(mut a, (0, -page), mods.shift),
         "Home" => go(mut a, (-refs.max_cols(), 0), mods.shift),

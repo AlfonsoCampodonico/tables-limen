@@ -137,7 +137,9 @@ pub fn launch(saved: Option[store.Loaded], now: Int, ahead: Int) -> App {
 }
 
 pub fn doc(self: App) -> store.Doc { self.docs[self.open] }
+
 pub fn sheet(self: App) -> sheet.Sheet { self.docs[self.open].sheet }
+
 pub fn sel(self: App) -> store.Selection { self.docs[self.open].sel }
 
 // The local date and time as a spreadsheet serial.

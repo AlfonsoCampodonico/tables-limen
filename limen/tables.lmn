@@ -1,0 +1,24 @@
+// Tables, a small spreadsheet.
+//
+//   tables          opens the window
+//   tables mcp      is a Model Context Protocol server, for local agents
+use app/mcp
+use time
+
+fn version() -> Str { "0.1.0" }
+
+// How far the local time is ahead of UTC, in milliseconds.
+fn ahead(clock: Clock) -> Int {
+    match time.local_zone(clock) {
+        Ok(zone) => time.offset_in(clock.now_ms(), zone) / 1min * 60_000,
+        Err(_) => 0,
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    if root.args().first() == Some("mcp") {
+        mcp.serve(root.stdin, root.stdout, version(), |tool, args| mcp.forward(root.net, root.fs, root.clock, ahead(root.clock), tool, args))
+        return Ok(())
+    }
+    Ok(())
+}

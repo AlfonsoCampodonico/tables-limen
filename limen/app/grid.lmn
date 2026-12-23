@@ -4,13 +4,20 @@ use engine/refs
 use engine/sheet
 
 pub fn row_h() -> Float { 26.0 }
+
 // The strip of column letters.
 pub fn head_h() -> Float { 24.0 }
+
 // The strip of row numbers.
 pub fn gutter() -> Float { 44.0 }
 
-pub fn most(a: Float, b: Float) -> Float { if a > b { a } else { b } }
-pub fn least(a: Float, b: Float) -> Float { if a < b { a } else { b } }
+pub fn most(a: Float, b: Float) -> Float {
+    if a > b { a } else { b }
+}
+
+pub fn least(a: Float, b: Float) -> Float {
+    if a < b { a } else { b }
+}
 
 // The part of the sheet in sight: how far it is scrolled, and the grid's size.
 pub struct View {
@@ -32,7 +39,9 @@ pub fn col_at(s: sheet.Sheet, x: Float) -> Int {
 }
 
 // The first row that scrolls. A header row is drawn with the column letters.
-pub fn first_row(s: sheet.Sheet) -> Int { if s.header { 1 } else { 0 } }
+pub fn first_row(s: sheet.Sheet) -> Int {
+    if s.header { 1 } else { 0 }
+}
 
 pub fn strip_height(s: sheet.Sheet) -> Float { head_h() + first_row(s).to_float() * row_h() }
 

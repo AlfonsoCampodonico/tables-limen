@@ -109,7 +109,9 @@ pub fn signature(a: state.App) -> Option[catalog.Function] {
         let mut name: Option[Str] = None
         match t.tok {
             parse.Open => open.push(last),
-            parse.Close => { let _ = open.pop() },
+            parse.Close => {
+                let _ = open.pop()
+            },
             parse.TName(n) => { name = Some(n) },
             _ => {},
         }
