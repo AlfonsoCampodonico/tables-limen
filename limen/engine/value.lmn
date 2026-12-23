@@ -234,11 +234,34 @@ fn read_number(s: Str) -> Option[Float] {
     if maths.is_finite(n) { Some(n) } else { None }
 }
 
+// The power of ten that `n`, more than 0, starts at. Counted, since a
+// logarithm costs far more, but where the two could differ.
+fn exponent(n: Float) -> Int {
+    let mut e = 0
+    // the powers this meets are exact, or the nearest there is to them
+    let mut p = 1.0
+    if n >= 1.0 {
+        while e < 15 && n >= p * 10.0 {
+            p = p * 10.0
+            e = e + 1
+        }
+    } else {
+        let mut q = 1.0
+        while e > -8 && n < p {
+            q = q * 10.0
+            p = 1.0 / q
+            e = e - 1
+        }
+    }
+    let close = |x: Float| (n - x).abs() < x * 1e-12
+    if e == 15 || e == -8 || close(p) || close(p * 10.0) { maths.floor(maths.log10(n)).to_int() } else { e }
+}
+
 // The shortest reading of `n` in at most `digits` significant digits, hiding
 // binary rounding noise such as `0.30000000000000004`.
 pub fn general(n: Float, digits: Int) -> Str {
     if n == 0.0 { return "0" }
-    let exp = maths.floor(maths.log10(n.abs())).to_int()
+    let exp = exponent(n.abs())
     if exp < -7 || exp >= 15 {
         let (mantissa, e) = words.split_once("{n:.{digits.min(6) - 1}e}", "e") ?? ("{n}", "0")
         return "{words.trim_zeros(mantissa)}E{(e.parse_int()) ?? 0}"

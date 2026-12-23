@@ -120,7 +120,9 @@ fn layer(a: state.App, l: Layer, cols: (Int, Int)) -> List[ui.Shape] {
             let y = row_y(l, p.row)
             let cell = column.vals[i]
             if let Some(t) = cell.style.fill { out.push(ui.Box(x - 1.0, y - 1.0, w, grid.row_h(), fill(t))) }
-            if cell.input != "" && a.editing?.pos != Some(p) { texts = texts + cell_text(a, p, x, y) }
+            if cell.input != "" && a.editing?.pos != Some(p) {
+                for t in cell_text(a, p, x, y) { texts.push(t) }
+            }
             i = i + 1
         }
         x = x + w
@@ -279,12 +281,16 @@ fn cells(a: state.App) -> List[ui.Shape] {
     out.push(ui.Within(gutter, top, v.width - gutter, v.height - top, layer(a, body, band.cols) + grip(a, body)))
     // the strip of letters
     let mut letters: List[ui.Shape] = []
-    for c in band.cols.0..<band.cols.1 { letters = letters + heading(col_left(a, c), 0.0, s.width(c), head, refs.col_name(c), c >= sel.min.col && c <= sel.max.col) }
+    for c in band.cols.0..<band.cols.1 {
+        for t in heading(col_left(a, c), 0.0, s.width(c), head, refs.col_name(c), c >= sel.min.col && c <= sel.max.col) { letters.push(t) }
+    }
     out.push(ui.Box(0.0, 0.0, v.width, head, ui.Sheer(ui.Plain, 0.03)))
     out.push(ui.Within(gutter, 0.0, v.width - gutter, head, letters))
     // the strip of numbers
     let mut numbers: List[ui.Shape] = []
-    for r in band.rows.0..<band.rows.1 { numbers = numbers + heading(0.0, row_y(body, r), gutter, grid.row_h(), "{r + 1}", r >= sel.min.row && r <= sel.max.row) }
+    for r in band.rows.0..<band.rows.1 {
+        for t in heading(0.0, row_y(body, r), gutter, grid.row_h(), "{r + 1}", r >= sel.min.row && r <= sel.max.row) { numbers.push(t) }
+    }
     out.push(ui.Box(0.0, head, gutter, v.height - head, ui.Sheer(ui.Plain, 0.03)))
     out.push(ui.Within(0.0, top, gutter, v.height - top, numbers))
     if s.header {

@@ -3,6 +3,7 @@
 use engine/date
 use engine/refs
 use engine/sheet
+use engine/tint
 use json
 
 // The active cell, and the opposite corner of the rectangle selected from it.
@@ -67,15 +68,97 @@ pub fn text(d: Doc) -> Str {
 }
 
 pub fn parse(id: Str, text: Str) -> Result[Doc, Str] {
+    if let Some(d) = quick(id, text) { return Ok(d) }
     let saved: Saved = json.decode(text)?
+    let mut d = empty(id, saved)
+    for (col, row, input, style) in saved.cells {
+        if !on_sheet(col, row) { return Err("a cell is off the sheet") }
+        d.sheet.put(refs.pos(col, row), sheet.Cell { input, style })
+    }
+    Ok(d)
+}
+
+fn on_sheet(col: Int, row: Int) -> Bool { col >= 0 && col < refs.max_cols() && row >= 0 && row < refs.max_rows() }
+
+// The table without its cells.
+fn empty(id: Str, saved: Saved) -> Doc {
     let mut s = sheet.new()
     s.header = saved.header
     for (col, w) in saved.widths { s.set_width(col, w) }
-    for (col, row, input, style) in saved.cells {
-        if col < 0 || col >= refs.max_cols() || row < 0 || row >= refs.max_rows() { return Err("a cell is off the sheet") }
-        s.put(refs.pos(col, row), sheet.Cell { input, style })
+    doc(id, saved.title, saved.modified, s)
+}
+
+// The same for a file as the app writes it: cells last, no spaces. They go
+// straight into the sheet, where decoding the file first would hold a large
+// table twice. None for any other file.
+fn quick(id: Str, text: Str) -> Option[Doc] {
+    let mark = "\"cells\":["
+    // inside a string its quotes would have backslashes
+    let start = text.index_of(mark)? + mark.len()
+    let saved: Saved = json.decode(text.slice(0, start) + "]}").ok()?
+    let mut d = empty(id, saved)
+    let b = text.to_bytes()
+    let mut styles: Map[Str, sheet.Style] = map()
+    let mut i = start
+    if text.slice(i, text.len()) == "]}" { return Some(d) }
+    let byte = |i: Int| b.get(i) ?? 0
+    while true {
+        if byte(i) != 91 { return None }
+        let (col, after) = whole(b, i + 1)?
+        let (row, after) = whole(b, after)?
+        if byte(after) != 34 || !on_sheet(col, row) { return None }
+        i = after + 1
+        let mut plain = true
+        while byte(i) != 34 {
+            if i >= b.len() { return None }
+            if byte(i) == 92 {
+                plain = false
+                i = i + 1
+            }
+            i = i + 1
+        }
+        let input: Str = if plain { text.slice(after + 1, i) } else { json.decode(text.slice(after, i + 1)).ok()? }
+        if byte(i + 1) != 44 || byte(i + 2) != 123 { return None }
+        let from = i + 2
+        let mut deep = 0
+        i = from
+        while true {
+            if byte(i) == 123 { deep = deep + 1 }
+            if byte(i) == 125 { deep = deep - 1 }
+            i = i + 1
+            if deep == 0 { break }
+            if i >= b.len() { return None }
+        }
+        let style = if i == from + 2 { sheet.plain() } else {
+            let said = text.slice(from, i)
+            if !styles.contains(said) {
+                let read: sheet.Style = json.decode(said).ok()?
+                styles[said] = read
+            }
+            styles[said]
+        }
+        d.sheet.put(refs.pos(col, row), sheet.Cell { input, style })
+        if byte(i) != 93 { return None }
+        match byte(i + 1) {
+            44 => { i = i + 2 },
+            93 => {
+                return if text.slice(i + 1, text.len()) == "]}" { Some(d) } else { None }
+            },
+            _ => { return None },
+        }
     }
-    Ok(doc(id, saved.title, saved.modified, s))
+    None
+}
+
+// The number at `i`, and where what follows its comma starts.
+fn whole(b: Bytes, i: Int) -> Option[(Int, Int)] {
+    let mut n = 0
+    let mut at = i
+    while let Some(c) = b.get(at) && c >= 48 && c <= 57 && at < i + 9 {
+        n = n * 10 + (c - 48)
+        at = at + 1
+    }
+    if at == i || b.get(at) != Some(44) { None } else { Some((n, at + 1)) }
 }
 
 fn file(id: Str) -> Str { id + ".table" }
@@ -151,4 +234,22 @@ test "tables come back as they were saved" (fs: virtual Fs) {
     assert_eq(l.deleted.map(|d| (d.doc.title, d.at)), [("Old", 1000)])
     assert_eq(l.unread, ["torn.table"])
     assert(!fs.exists("d.table"))
+}
+
+test "a file is read the same in one pass or two" {
+    let mut s = sheet.new()
+    for (i, input) in ["", "plain", "a \"quoted\" \\ one\n}]", "é", "=IF(A1=\"]}\", 1, 2)"].with_index() {
+        s.enter(refs.pos(i, i * 3), input)
+        s.restyle(refs.cell(refs.pos(i, i * 3)), |st| { st with bold: true, fill: Some(tint.Shade(i, 1)) })
+    }
+    s.set_width(2, 90.0)
+    for d in [doc("a", "the \"cells\":[ table", 5, s), doc("b", "", 0, sheet.new())] {
+        let one = quick("a", text(d)) ?? panic("not read quickly")
+        assert_eq(text(one), text(d))
+        // spaces are for the other way
+        let spaced = text(d).replace("\"cells\":", "\"cells\": ")
+        assert(quick("a", spaced).is_none())
+        assert_eq(parse("a", spaced).map(|x| text(x)), Ok(text(d)))
+    }
+    for bad in ["", "\"cells\":[", "\"cells\":[[1,2,\"", text(doc("a", "", 0, s)).slice(0, 200)] { assert(parse("a", bad).is_err()) }
 }
