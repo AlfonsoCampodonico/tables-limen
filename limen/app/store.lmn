@@ -1,0 +1,154 @@
+// The tables a person keeps, as files: `<id>.table` for each one, and
+// `deleted.json`, which says which of them were deleted, and when.
+use engine/date
+use engine/refs
+use engine/sheet
+use json
+
+// The active cell, and the opposite corner of the rectangle selected from it.
+pub struct Selection {
+    pub active: refs.Pos,
+    pub far: refs.Pos,
+}
+
+pub fn at_cell(p: refs.Pos) -> Selection { Selection { active: p, far: p } }
+
+pub fn rect(self: Selection) -> refs.Rect { refs.rect(self.active, self.far) }
+
+pub struct Doc {
+    pub id: Str,
+    pub title: Str,
+    // Milliseconds since 1970, UTC.
+    pub modified: Int,
+    pub sheet: sheet.Sheet,
+    pub undo: List[(sheet.Sheet, Selection)],
+    pub redo: List[(sheet.Sheet, Selection)],
+    pub sel: Selection,
+}
+
+pub fn doc(id: Str, title: Str, modified: Int, s: sheet.Sheet) -> Doc {
+    Doc { id, title, modified, sheet: s, undo: [], redo: [], sel: at_cell(refs.pos(0, 0)) }
+}
+
+// Selects as much of `sel` as is on the sheet.
+pub fn pick(mut self: Doc, sel: Selection) {
+    let (cols, rows) = (self.sheet.cols, self.sheet.rows)
+    let clamp = |p: refs.Pos| refs.pos(p.col.max(0).min(cols - 1), p.row.max(0).min(rows - 1))
+    self.sel = Selection { active: clamp(sel.active), far: clamp(sel.far) }
+}
+
+// A deleted table, kept for a while in case it's wanted back.
+pub struct Deleted {
+    pub doc: Doc,
+    // When it was deleted, in milliseconds since 1970.
+    pub at: Int,
+}
+
+// How long a deleted table is kept.
+pub fn keep_ms() -> Int { 30 * 86_400_000 }
+
+// A table as written to disk, in the form the Rust version writes.
+pub struct Saved {
+    title: Str,
+    modified: Int,
+    header: Bool,
+    widths: List[(Int, Float)],
+    cells: List[(Int, Int, Str, sheet.Style)],
+}
+
+pub fn text(d: Doc) -> Str {
+    json.encode(Saved {
+        title: d.title,
+        modified: d.modified,
+        header: d.sheet.header,
+        widths: d.sheet.widths.entries().map(|e| (e.0, e.1)),
+        cells: d.sheet.cells.entries().map(|e| (e.0.col, e.0.row, e.1.input, e.1.style)),
+    })
+}
+
+pub fn parse(id: Str, text: Str) -> Result[Doc, Str] {
+    let saved: Saved = json.decode(text)?
+    let mut s = sheet.new()
+    s.header = saved.header
+    for (col, w) in saved.widths { s.set_width(col, w) }
+    for (col, row, input, style) in saved.cells {
+        if col < 0 || col >= refs.max_cols() || row < 0 || row >= refs.max_rows() { return Err("a cell is off the sheet") }
+        s.put(refs.pos(col, row), sheet.Cell { input, style })
+    }
+    Ok(doc(id, saved.title, saved.modified, s))
+}
+
+fn file(id: Str) -> Str { id + ".table" }
+
+fn put(fs: Fs, path: Str, text: Str) -> Result[(), IoError] {
+    // Written beside it first, so a table is never half there.
+    fs.write(path + ".new", text)?
+    fs.rename(path + ".new", path)
+}
+
+pub fn save(fs: Fs, d: Doc) -> Result[(), IoError] { put(fs, file(d.id), text(d)) }
+
+pub fn remove(fs: Fs, id: Str) -> Result[(), IoError] { fs.remove(file(id)) }
+
+// When each deleted table was deleted.
+pub fn save_deleted(fs: Fs, deleted: List[(Str, Int)]) -> Result[(), IoError] { put(fs, "deleted.json", json.encode(deleted)) }
+
+pub struct Loaded {
+    pub docs: List[Doc],
+    pub deleted: List[Deleted],
+    // Files that say `.table` and could not be read as one. They are left alone.
+    pub unread: List[Str],
+}
+
+// Everything kept in the folder, most recently edited first; None when it
+// never held any. Tables deleted long enough ago go for good.
+pub fn load(fs: Fs, now: Int) -> Result[Option[Loaded], IoError] {
+    let names = (fs.list("")?).filter(|n| n.ends_with(".table"))
+    let gone: List[(Str, Int)] = if fs.exists("deleted.json") {
+        json.decode(fs.read("deleted.json")?).map_error(|e| Failed("deleted.json: {e}"))?
+    } else {
+        []
+    }
+    if names.is_empty() && !fs.exists("deleted.json") { return Ok(None) }
+    let mut out = Loaded { docs: [], deleted: [], unread: [] }
+    for name in names {
+        let id = name.slice(0, name.len() - 6)
+        let at = gone.find(|g| g.0 == id).map(|g| g.1)
+        if let Some(at) = at && now - at >= keep_ms() {
+            fs.remove(name)?
+            continue
+        }
+        match parse(id, fs.read(name)?) {
+            Ok(d) => match at {
+                Some(at) => out.deleted.push(Deleted { doc: d, at }),
+                None => out.docs.push(d),
+            },
+            Err(_) => out.unread.push(name),
+        }
+    }
+    out.docs = out.docs.sort_by(|d| -d.modified)
+    out.deleted = out.deleted.sort_by(|d| -d.at)
+    Ok(Some(out))
+}
+
+test "tables come back as they were saved" (fs: virtual Fs) {
+    let mut s = sheet.new()
+    s.enter(refs.pos(0, 0), "$12.50")
+    s.enter(refs.pos(1, 4), "=A1*2")
+    s.restyle(refs.cell(refs.pos(1, 4)), |st| { st with bold: true, decimals: Some(1) })
+    s.set_width(1, 180.0)
+    s.header = true
+    assert_eq(load(fs, 0).map(|l| l.is_none()), Ok(true))
+    save(fs, doc("a", "First", 5, s)) ?? panic("not written")
+    save(fs, doc("b", "Second", 9, sheet.new())) ?? panic("not written")
+    save(fs, doc("c", "Old", 7, sheet.new())) ?? panic("not written")
+    save(fs, doc("d", "Older", 7, sheet.new())) ?? panic("not written")
+    fs.write("torn.table", "\{\"title\"") ?? panic("not written")
+    save_deleted(fs, [("c", 1000), ("d", 0)]) ?? panic("not written")
+    let l = (load(fs, keep_ms() + 10) ?? panic("not read")) ?? panic("nothing there")
+    assert_eq(l.docs.map(|d| d.title), ["Second", "First"])
+    assert_eq(l.docs[1].sheet, s)
+    assert_eq(l.deleted.map(|d| (d.doc.title, d.at)), [("Old", 1000)])
+    assert_eq(l.unread, ["torn.table"])
+    assert(!fs.exists("d.table"))
+}

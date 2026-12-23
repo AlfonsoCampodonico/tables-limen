@@ -1,0 +1,200 @@
+// What the pointer does in the grid. Places are from the grid's corner.
+use app/commands
+use app/edit
+use app/grid
+use app/state
+use engine/refs
+use engine/sheet
+
+// The cell the fill handle hangs from: the selection's last, unless a cell is
+// being edited or the selection reaches the sheet's end.
+pub fn handle(a: state.App) -> Option[refs.Pos] {
+    let r = a.sel().rect()
+    let s = a.sheet()
+    if a.editing.is_some() || r.max.row + 1 == s.rows || r.max.col + 1 == s.cols { None } else { Some(r.max) }
+}
+
+fn on_handle(a: state.App, x: Float, y: Float) -> Bool {
+    let Some(p) = handle(a) else { return false }
+    let s = a.sheet()
+    let (cx, cy) = grid.corner(s, a.view, p)
+    let (dx, dy) = (x - cx - s.width(p.col), y - cy - grid.row_h())
+    // one scrolled out of sight is under the letters or the numbers
+    let hidden = cx + s.width(p.col) < grid.gutter() || p.row >= grid.first_row(s) && cy + grid.row_h() < grid.strip_height(s)
+    !hidden && dx >= -8.0 && dx < 6.0 && dy >= -8.0 && dy < 6.0
+}
+
+pub fn press(mut a: state.App, x: Float, y: Float, clicks: Int, shift: Bool) {
+    let s = a.sheet()
+    let zone = grid.zone(s, x, y)
+    let p = grid.cell_at(s, a.view, x, y, zone)
+    let last = refs.pos(s.cols - 1, s.rows - 1)
+    if on_handle(a, x, y) {
+        a.hold = state.Filling(a.sel().rect())
+        return
+    }
+    if zone == grid.Letters && let Some(col) = grid.edge_at(s, a.view, x) {
+        if clicks == 2 {
+            let w = fitted(a, col)
+            a.change(|mut s: sheet.Sheet| s.set_width(col, w))
+        } else {
+            a.hold = state.Resizing(col, s.width(col), x)
+        }
+        return
+    }
+    if edit.can_point(a) {
+        a.hold = state.Pointing(p)
+        if zone == grid.Gutter { edit.point_at(mut a, refs.pos(0, p.row), refs.pos(last.col, p.row)) } else { edit.point_at(mut a, p, p) }
+        return
+    }
+    edit.settle(mut a)
+    a.tab_from = None
+    let from = a.sel().active
+    match zone {
+        grid.Corner => a.choose(refs.pos(0, 0), last),
+        grid.Gutter => {
+            a.choose(refs.pos(0, if shift { from.row } else { p.row }), refs.pos(last.col, p.row))
+            a.hold = state.Rows
+        },
+        grid.Letters => {
+            a.choose(refs.pos(if shift { from.col } else { p.col }, 0), refs.pos(p.col, last.row))
+            a.hold = state.Columns
+        },
+        _ => {
+            a.choose(if shift { from } else { p }, p)
+            if clicks == 2 { edit.begin(mut a, state.InCell, None) } else { a.hold = state.Selecting }
+        },
+    }
+}
+
+pub fn drag(mut a: state.App, x: Float, y: Float) {
+    let s = a.sheet()
+    let p = grid.cell_at(s, a.view, x, y, grid.Body)
+    let active = a.sel().active
+    let last = refs.pos(s.cols - 1, s.rows - 1)
+    let band = grid.visible(s, a.view)
+    let mut to = p
+    match a.hold {
+        state.Selecting => a.choose(active, p),
+        state.Columns => {
+            a.choose(refs.pos(active.col, 0), refs.pos(p.col, last.row))
+            to = refs.pos(p.col, band.rows.0)
+        },
+        state.Rows => {
+            a.choose(refs.pos(0, active.row), refs.pos(last.col, p.row))
+            to = refs.pos(band.cols.0, p.row)
+        },
+        state.Pointing(from) => edit.point_at(mut a, from, p),
+        state.Filling(_) => { a.hold = state.Filling(fill_target(a.sel().rect(), p)) },
+        state.Resizing(col, from, at) => {
+            // the width follows the pointer, and becomes one change at the end
+            a.docs[a.open].sheet.set_width(col, from + x - at)
+            return
+        },
+        state.Nothing => { return },
+    }
+    // Past the edge, the grid scrolls to what the pointer is over.
+    if x < grid.gutter() || x > a.view.width || y < grid.strip_height(s) || y > a.view.height { a.reveal(to) }
+}
+
+pub fn release(mut a: state.App) {
+    let hold = a.hold
+    a.hold = state.Nothing
+    match hold {
+        state.Filling(dst) => {
+            let src = a.sel().rect()
+            if dst != src {
+                a.change(|mut s: sheet.Sheet| s.fill(src, dst))
+                a.choose(dst.min, dst.max)
+            }
+        },
+        state.Resizing(col, from, _) => {
+            let to = a.sheet().width(col)
+            a.docs[a.open].sheet.set_width(col, from)
+            a.change(|mut s: sheet.Sheet| s.set_width(col, to))
+        },
+        _ => {},
+    }
+}
+
+// The other button: chooses what is under the pointer unless it already is,
+// for the menu that follows.
+pub fn aside(mut a: state.App, x: Float, y: Float) {
+    edit.settle(mut a)
+    let s = a.sheet()
+    let zone = grid.zone(s, x, y)
+    let p = grid.cell_at(s, a.view, x, y, zone)
+    if a.sel().rect().contains(p) { return }
+    match zone {
+        grid.Gutter => a.choose(refs.pos(0, p.row), refs.pos(s.cols - 1, p.row)),
+        grid.Letters => a.choose(refs.pos(p.col, 0), refs.pos(p.col, s.rows - 1)),
+        _ => a.choose(p, p),
+    }
+}
+
+// The block the fill handle would cover with the pointer over `p`: the source
+// grown along whichever axis the pointer is furthest along.
+fn fill_target(src: refs.Rect, p: refs.Pos) -> refs.Rect {
+    let past = |at: Int, lo: Int, hi: Int| if at < lo { lo - at } else { (at - hi).max(0) }
+    let down = past(p.row, src.min.row, src.max.row)
+    let across = past(p.col, src.min.col, src.max.col)
+    if down == 0 && across == 0 {
+        src
+    } else if down >= across {
+        refs.rect(refs.pos(src.min.col, src.min.row.min(p.row)), refs.pos(src.max.col, src.max.row.max(p.row)))
+    } else {
+        refs.rect(refs.pos(src.min.col.min(p.col), src.min.row), refs.pos(src.max.col.max(p.col), src.max.row))
+    }
+}
+
+fn fitted(a: state.App, col: Int) -> Float {
+    let s = a.sheet()
+    let all = refs.rect(refs.pos(col, 0), refs.pos(col, s.rows))
+    let widest = s.filled(all).map(|p| grid.text_width(a.calc.display(s, p), s.style(p).bold)).fold(0.0, grid.most)
+    if widest == 0.0 { sheet.default_width() } else { widest + 18.0 }
+}
+
+fn middle(a: state.App, p: refs.Pos) -> (Float, Float) {
+    let (x, y) = grid.corner(a.sheet(), a.view, p)
+    (x + 20.0, y + 13.0)
+}
+
+test "press, drag, fill and resize" {
+    let mut a = state.launch(None, 5_000_000_000, 0)
+    let (b2, c4) = (refs.pos(1, 1), refs.pos(2, 3))
+    let (x, y) = middle(a, b2)
+    press(mut a, x, y, 1, false)
+    let (x, y) = middle(a, c4)
+    drag(mut a, x, y)
+    release(mut a)
+    assert_eq(a.sel().rect().name(), "B2:C4")
+    let (x, y) = middle(a, refs.pos(1, 0))
+    press(mut a, x, 5.0, 1, false)
+    assert_eq(a.sel().rect().cols(), 1)
+    assert_eq(a.sel().rect().rows(), a.sheet().rows)
+    // the fill handle, down two rows
+    let f9 = refs.pos(5, 8)
+    a.change(|mut s: sheet.Sheet| s.enter(f9, "Week 1"))
+    a.choose(f9, f9)
+    let (x, y) = grid.corner(a.sheet(), a.view, f9)
+    press(mut a, x + a.sheet().width(5), y + 26.0, 1, false)
+    drag(mut a, x + 5.0, y + 70.0)
+    release(mut a)
+    assert_eq(a.sheet().input(refs.pos(5, 10)), "Week 3")
+    // a column's edge
+    let edge = grid.gutter() + a.sheet().width(0)
+    press(mut a, edge, 5.0, 1, false)
+    drag(mut a, edge + 20.0, 5.0)
+    release(mut a)
+    assert_eq(a.sheet().width(0), 152.0)
+    let _ = commands.command(mut a, "undo")
+    assert_eq(a.sheet().width(0), 132.0)
+    // pointing at cells while a formula is typed
+    a.choose(f9, f9)
+    edit.begin(mut a, state.InCell, Some("="))
+    let (x, y) = middle(a, b2)
+    press(mut a, x, y, 1, false)
+    assert_eq(a.editing?.text, Some("=B2"))
+    aside(mut a, x, y)
+    assert_eq((a.editing.is_none(), a.sel().active), (true, b2))
+}

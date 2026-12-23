@@ -1,0 +1,145 @@
+// The table-level things a person does: open, make, copy, delete, undo.
+use app/edit
+use app/state
+use app/store
+use engine/refs
+use engine/sheet
+
+pub fn open(mut a: state.App, id: Str) {
+    if a.doc().id == id { return }
+    edit.settle(mut a)
+    if let Some(i) = a.index_of(id) { a.show(i) }
+}
+
+pub fn make(mut a: state.App, title: Str, s: sheet.Sheet) {
+    edit.settle(mut a)
+    a.search = ""
+    a.showing_deleted = false
+    a.add_doc(title, s)
+    a.undeletes = []
+    a.show(0)
+}
+
+pub fn duplicate(mut a: state.App, id: Str) {
+    edit.settle(mut a)
+    if let Some(i) = a.index_of(id) {
+        let d = a.docs[i]
+        make(mut a, d.title + " copy", d.sheet)
+    }
+}
+
+// Moves a table to the deleted ones.
+pub fn delete(mut a: state.App, id: Str) {
+    edit.settle(mut a)
+    let Some(i) = a.index_of(id) else { return }
+    let was_open = i == a.open
+    a.deleted = [store.Deleted { doc: a.docs[i], at: a.now }] + a.deleted
+    a.deleted_changed = true
+    a.docs = a.docs.take(i) + a.docs.skip(i + 1)
+    a.undeletes.push(id)
+    if a.docs.is_empty() {
+        a.add_doc("", sheet.new())
+        a.open = 0
+    }
+    if was_open {
+        a.show(i.min(a.docs.len() - 1))
+    } else if i < a.open {
+        a.open = a.open - 1
+    }
+}
+
+fn drop_deleted(mut a: state.App, id: Str) {
+    a.deleted = a.deleted.filter(|d| d.doc.id != id)
+    a.undeletes = a.undeletes.filter(|u| u != id)
+    a.deleted_changed = true
+    if a.deleted.is_empty() { a.showing_deleted = false }
+}
+
+// Puts a deleted table back in the list where its date places it, and opens it.
+pub fn restore(mut a: state.App, id: Str) {
+    let Some(found) = a.deleted.find(|d| d.doc.id == id) else { return }
+    edit.settle(mut a)
+    drop_deleted(mut a, id)
+    let d = found.doc
+    let newer = a.docs.filter(|x| x.modified >= d.modified)
+    let older = a.docs.filter(|x| x.modified < d.modified)
+    a.docs = newer + [d] + older
+    a.show(newer.len())
+}
+
+// Deletes a deleted table for good.
+pub fn purge(mut a: state.App, id: Str) {
+    if !a.deleted.any(|d| d.doc.id == id) { return }
+    drop_deleted(mut a, id)
+    a.purged.push(id)
+}
+
+pub fn undo(mut a: state.App) {
+    if let Some(id) = a.undeletes.last() {
+        a.showing_deleted = false
+        restore(mut a, id)
+        return
+    }
+    let mut d = a.doc()
+    let Some((s, sel)) = d.undo.pop() else { return }
+    d.redo.push((d.sheet, d.sel))
+    step(mut a, d, s, sel)
+}
+
+pub fn redo(mut a: state.App) {
+    let mut d = a.doc()
+    let Some((s, sel)) = d.redo.pop() else { return }
+    d.undo.push((d.sheet, d.sel))
+    step(mut a, d, s, sel)
+}
+
+fn step(mut a: state.App, d: store.Doc, s: sheet.Sheet, sel: store.Selection) {
+    a.docs[a.open] = { d with sheet: s, sel: sel }
+    a.touched_at(a.open)
+    a.reveal(sel.active)
+}
+
+// Names the table at `i`, unless the title field holds a name still being
+// typed.
+pub fn rename_at(mut a: state.App, i: Int, title: Str) -> Result[(), Str] {
+    if i == a.open {
+        if a.title.trim() != a.docs[i].title { return Err("The person is renaming this table. Try again shortly.") }
+        a.title = title
+    }
+    if a.docs[i].title != title {
+        a.docs[i].title = title
+        a.touched_at(i)
+    }
+    Ok(())
+}
+
+test "delete, undo, restore and purge" {
+    let mut a = state.launch(None, 5_000_000_000, 0)
+    let ids = |a: state.App| a.docs.map(|d| d.id)
+    let all = ids(a)
+    delete(mut a, "trip")
+    assert_eq(ids(a), ["budget", "mortgage", "books"])
+    assert_eq(a.doc().id, "budget")
+    undo(mut a)
+    assert_eq(ids(a), all)
+    assert_eq(a.doc().id, "trip")
+    delete(mut a, "books")
+    purge(mut a, "books")
+    assert_eq((a.purged, a.deleted.len(), a.undeletes.len()), (["books"], 0, 0))
+    for id in ["budget", "trip", "mortgage"] { delete(mut a, id) }
+    assert_eq((a.docs.len(), a.doc().title, a.deleted.len()), (1, "", 3))
+}
+
+test "undo and redo" {
+    let mut a = state.launch(None, 5_000_000_000, 0)
+    let p = refs.pos(0, 1)
+    a.change(|mut s: sheet.Sheet| s.enter(p, "Mortgage"))
+    undo(mut a)
+    assert_eq(a.sheet().input(p), "Rent")
+    redo(mut a)
+    assert_eq(a.sheet().input(p), "Mortgage")
+    redo(mut a)
+    a.title = "Renamed"
+    make(mut a, "New", sheet.new())
+    assert_eq(a.docs.map(|d| d.title).take(2), ["New", "Renamed"])
+}

@@ -1,0 +1,510 @@
+// Commands from keys, menus and the toolbar, and moving around the grid.
+use app/edit
+use app/grid
+use app/state
+use app/tables
+use engine/delimited
+use engine/parse
+use engine/refs
+use engine/run
+use engine/sheet
+use engine/tint
+use engine/value
+use engine/words
+
+// Moves the active cell, or the selection's far corner when extending.
+pub fn go(mut a: state.App, by: (Int, Int), extend: Bool) {
+    let sel = a.sel()
+    let to = grid.step(a.sheet(), if extend { sel.far } else { sel.active }, by)
+    a.choose(if extend { sel.active } else { to }, to)
+    a.tab_from = None
+    a.reveal(to)
+}
+
+// Jumps to the end of the run of filled cells, as Command-arrow does.
+fn jump(mut a: state.App, by: (Int, Int), extend: Bool) {
+    let sel = a.sel()
+    let s = a.sheet()
+    let filled = |p: refs.Pos| s.input(p) != ""
+    let start = if extend { sel.far } else { sel.active }
+    let mut p = grid.step(s, start, by)
+    let within = filled(start) && filled(p)
+    while true {
+        let next = grid.step(s, p, by)
+        if next == p || within && !filled(next) || !within && filled(p) { break }
+        p = next
+    }
+    a.choose(if extend { sel.active } else { p }, p)
+    a.reveal(p)
+}
+
+// After Return: down a row, back to where a run of Tabs began.
+fn next_row(mut a: state.App, back: Bool) {
+    if let Some(col) = a.tab_from && !back {
+        let p = refs.pos(col, a.sel().active.row)
+        a.choose(p, p)
+    }
+    go(mut a, (0, if back { -1 } else { 1 }), false)
+}
+
+fn next_col(mut a: state.App, back: Bool) {
+    let from = a.tab_from ?? a.sel().active.col
+    go(mut a, (if back { -1 } else { 1 }, 0), false)
+    a.tab_from = Some(from)
+}
+
+// The keys held with another.
+pub struct Mods {
+    pub shift: Bool,
+    pub alt: Bool,
+    pub command: Bool,
+}
+
+pub fn no_mods() -> Mods { Mods { shift: false, alt: false, command: false } }
+
+fn arrow(key: Str) -> Option[(Int, Int)] {
+    match key {
+        "Left" => Some((-1, 0)),
+        "Right" => Some((1, 0)),
+        "Up" => Some((0, -1)),
+        "Down" => Some((0, 1)),
+        _ => None,
+    }
+}
+
+// A key pressed in the grid: its name, or the text it types.
+pub fn key(mut a: state.App, name: Str, mods: Mods) {
+    if a.editing.is_some() {
+        edit_key(mut a, name, mods)
+        return
+    }
+    if let Some(by) = arrow(name) {
+        if mods.command { jump(mut a, by, mods.shift) } else { go(mut a, by, mods.shift) }
+        return
+    }
+    let page = (grid.most((a.view.height - grid.head_h()) / grid.row_h(), 2.0)).to_int() - 1
+    match name {
+        "Enter" | "F2" => edit.begin(mut a, state.InCell, None),
+        "Tab" => next_col(mut a, mods.shift),
+        "Backspace" | "Delete" => { let _ = command(mut a, "clear") },
+        "PageDown" => go(mut a, (0, page), mods.shift),
+        "PageUp" => go(mut a, (0, -page), mods.shift),
+        "Home" => go(mut a, (-refs.max_cols(), 0), mods.shift),
+        "End" => go(mut a, (refs.max_cols(), 0), mods.shift),
+        "Escape" => {
+            if a.showing_deleted { a.showing_deleted = false } else { a.clip = None }
+        },
+        _ => {
+            // a name is longer than what a key types
+            if !mods.command && name.chars().len() == 1 { edit.begin(mut a, state.InCell, Some(name)) }
+        },
+    }
+}
+
+// The keys the app wants before the text field over the cell takes them.
+pub fn claims(a: state.App) -> List[Str] {
+    let Some(e) = a.editing else { return [] }
+    let mut out = ["Enter", "Tab", "Escape", "F2", "F4"]
+    let options = !edit.completions(a).is_empty()
+    if options { out = out + ["Up", "Down"] }
+    if e.fresh && e.place == state.InCell && (edit.can_point(a) || !e.text.starts_with("=")) {
+        out = out + ["Left", "Right"]
+        if !options { out = out + ["Up", "Down"] }
+    }
+    out
+}
+
+fn edit_key(mut a: state.App, name: Str, mods: Mods) {
+    let Some(e) = a.editing else { return }
+    let options = edit.completions(a)
+    let pick = e.pick.min((options.len() - 1).max(0))
+    match name {
+        "Escape" => { a.editing = None },
+        "Enter" | "Tab" if !options.is_empty() && !mods.shift => edit.complete(mut a, options[pick]),
+        "Enter" => {
+            edit.commit(mut a)
+            next_row(mut a, mods.shift)
+        },
+        "Tab" => {
+            edit.commit(mut a)
+            next_col(mut a, mods.shift)
+        },
+        "Down" if !options.is_empty() => { a.editing = Some({ e with pick: (pick + 1) % options.len() }) },
+        "Up" if !options.is_empty() => { a.editing = Some({ e with pick: (pick + options.len() - 1) % options.len() }) },
+        "F2" => { a.editing = Some({ e with fresh: !e.fresh }) },
+        "F4" => edit.cycle_absolute(mut a),
+        _ => {
+            let Some(by) = arrow(name) else { return }
+            if !e.fresh || e.place != state.InCell || mods.command || mods.alt { return }
+            if edit.can_point(a) {
+                let (from, to) = if e.pointed.is_some() { e.point } else { (e.pos, e.pos) }
+                let next = grid.step(a.sheet(), to, by)
+                edit.point_at(mut a, if mods.shift && e.pointed.is_some() { from } else { next }, next)
+                a.reveal(next)
+            } else if !e.text.starts_with("=") {
+                edit.commit(mut a)
+                go(mut a, by, false)
+            }
+        },
+    }
+}
+
+fn restyle(mut a: state.App, f: fn(sheet.Style) -> sheet.Style) {
+    let r = a.sel().rect()
+    a.change(|mut s: sheet.Sheet| s.restyle(r, f))
+}
+
+fn align(mut a: state.App, to: sheet.HAlign) {
+    let next = if a.style().align == Some(to) { None } else { Some(to) }
+    restyle(mut a, |st| { st with align: next })
+}
+
+fn format(mut a: state.App, f: value.Format) { restyle(mut a, |st| { st with format: f, decimals: None }) }
+
+fn decimals(mut a: state.App, by: Int) {
+    // Step from what the active cell shows now.
+    let shown = a.calc.display(a.sheet(), a.sel().active)
+    let places = words.split_once(shown, ".").map(|p| p.1.chars().take_while(|c| c >= "0" && c <= "9").len()) ?? 0
+    restyle(mut a, |st| { st with decimals: Some((places + by).max(0).min(10)) })
+}
+
+fn splice(mut a: state.App, cols: Bool, at: Int, count: Int) {
+    let edit = refs.Splice { cols, at, count }
+    a.change(|mut s: sheet.Sheet| s.splice(edit))
+}
+
+// Runs a named command; false when there is none so named. Menus, keys and
+// the toolbar all come here.
+pub fn command(mut a: state.App, id: Str) -> Bool {
+    // These leave a cell being edited as it is.
+    match id {
+        "deleted" => {
+            a.showing_deleted = !a.showing_deleted && !a.deleted.is_empty()
+            return true
+        },
+        "sum" | "average" | "count" | "min" | "max" if a.editing.is_none() => {
+            total(mut a, id.to_upper())
+            return true
+        },
+        _ => edit.commit(mut a),
+    }
+    let r = a.sel().rect()
+    match id {
+        "new" => tables.make(mut a, "", sheet.new()),
+        "undo" => tables.undo(mut a),
+        "redo" => tables.redo(mut a),
+        "copy" | "cut" => copy(mut a, id == "cut"),
+        "paste" => a.tasks.push(state.Paste),
+        "clear" => a.change(|mut s: sheet.Sheet| s.clear(r)),
+        "clear-style" => restyle(mut a, |_| sheet.plain()),
+        "select-all" => a.choose(refs.pos(0, 0), refs.pos(a.sheet().cols - 1, a.sheet().rows - 1)),
+        "bold" => {
+            let on = !a.style().bold
+            restyle(mut a, |st| { st with bold: on })
+        },
+        "italic" => {
+            let on = !a.style().italic
+            restyle(mut a, |st| { st with italic: on })
+        },
+        "left" => align(mut a, sheet.Left),
+        "center" => align(mut a, sheet.Center),
+        "right" => align(mut a, sheet.Right),
+        "auto" => format(mut a, value.Auto),
+        "number" => format(mut a, value.Number),
+        "currency" => format(mut a, value.Currency),
+        "percent" => format(mut a, value.Percent),
+        "date" => format(mut a, value.Date),
+        "text" => format(mut a, value.Text),
+        "more-decimals" => decimals(mut a, 1),
+        "fewer-decimals" => decimals(mut a, -1),
+        "row-above" => splice(mut a, false, r.min.row, r.rows()),
+        "row-below" => splice(mut a, false, r.max.row + 1, r.rows()),
+        "col-left" => splice(mut a, true, r.min.col, r.cols()),
+        "col-right" => splice(mut a, true, r.max.col + 1, r.cols()),
+        "delete-rows" => {
+            splice(mut a, false, r.min.row, -r.rows())
+            let p = refs.pos(a.sel().active.col, r.min.row)
+            a.choose(p, p)
+        },
+        "delete-cols" => {
+            splice(mut a, true, r.min.col, -r.cols())
+            let p = refs.pos(r.min.col, a.sel().active.row)
+            a.choose(p, p)
+        },
+        "sort-up" | "sort-down" => sort(mut a, a.sel().active.col, id == "sort-down"),
+        "header" => a.change(|mut s: sheet.Sheet| { s.header = !s.header }),
+        "fill-down" => fill_edge(mut a, true),
+        "fill-right" => fill_edge(mut a, false),
+        "copy-csv" => a.tasks.push(state.Copy(csv(a))),
+        "import" => a.tasks.push(state.Import),
+        "export" => {
+            let title = if a.doc().title == "" { "Untitled" } else { a.doc().title }
+            a.tasks.push(state.Export(title.replace("/", "-").replace(":", "-") + ".csv", csv(a)))
+        },
+        "duplicate" => tables.duplicate(mut a, a.doc().id),
+        "delete" => tables.delete(mut a, a.doc().id),
+        _ => {
+            let Some((way, rest)) = words.split_once(id, ":") else { return false }
+            match way {
+                "sort-up" | "sort-down" => {
+                    let Some(col) = rest.parse_int() else { return false }
+                    sort(mut a, col, way == "sort-down")
+                },
+                "color" | "fill" => {
+                    let t = tint.from_name(rest).ok()
+                    restyle(mut a, |st| if way == "fill" { { st with fill: t } } else { { st with color: t } })
+                },
+                "open" => tables.open(mut a, rest),
+                "restore" => tables.restore(mut a, rest),
+                "purge" => tables.purge(mut a, rest),
+                _ => { return false },
+            }
+        },
+    }
+    true
+}
+
+// Sorts the selected rows by one of their columns, or the rows around a
+// single cell.
+fn sort(mut a: state.App, col: Int, descending: Bool) {
+    let sel = a.sel()
+    let r = a.sheet().trim(sel.rect())
+    let region = if r.rows() > 1 && r.cols() > 1 { a.sheet().sort_within(r) } else { a.sheet().sort_region(refs.pos(col, sel.active.row)) }
+    if let Some(region) = region {
+        let values = a.calc.values
+        a.change(|mut s: sheet.Sheet| s.sort(region, col, descending, values))
+    }
+}
+
+// Copies the selection's first row or column over the rest of it, or into a
+// single one from its neighbour.
+fn fill_edge(mut a: state.App, down: Bool) {
+    let r = a.sel().rect()
+    let (src, dst) = if down {
+        let top = if r.rows() == 1 { (r.min.row - 1).max(0) } else { r.min.row }
+        let row = |from: Int, to: Int| refs.rect(refs.pos(r.min.col, from), refs.pos(r.max.col, to))
+        (row(top, top), row(top, r.max.row))
+    } else {
+        let left = if r.cols() == 1 { (r.min.col - 1).max(0) } else { r.min.col }
+        let col = |from: Int, to: Int| refs.rect(refs.pos(from, r.min.row), refs.pos(to, r.max.row))
+        (col(left, left), col(left, r.max.col))
+    }
+    a.change(|mut s: sheet.Sheet| s.fill(src, dst))
+}
+
+fn column(r: refs.Rect, col: Int) -> refs.Rect { refs.rect(refs.pos(col, r.min.row), refs.pos(col, r.max.row)) }
+
+// Totals the selection beneath it, or starts a total of the numbers above the
+// active cell.
+fn total(mut a: state.App, name: Str) {
+    let r = a.sheet().trim(a.sel().rect())
+    let calc = a.calc
+    if !r.is_single() && calc.summary(r).numbers > 0 {
+        let row = r.max.row + 1
+        let cols = (r.min.col..<r.max.col + 1).filter(|c| calc.summary(column(r, c)).numbers > 0)
+        a.change(|mut s: sheet.Sheet| {
+            for col in cols { s.enter(refs.pos(col, row), "={name}({column(r, col).name()})") }
+        })
+        let to = refs.pos(cols[0], row)
+        a.choose(to, to)
+        a.reveal(to)
+        return
+    }
+    let at = a.sel().active
+    let mut top = at.row
+    while top > 0 && calc.summary(refs.cell(refs.pos(at.col, top - 1))).numbers == 1 { top = top - 1 }
+    edit.begin(mut a, state.InCell, Some(if top < at.row {
+        "={name}({refs.rect(refs.pos(at.col, top), refs.pos(at.col, at.row - 1)).name()})"
+    } else {
+        "={name}("
+    }))
+}
+
+fn copy(mut a: state.App, cut: Bool) {
+    let s = a.sheet()
+    let rect = s.trim(a.sel().rect())
+    let calc = a.calc
+    let text = delimited.write((rect.min.row..<rect.max.row + 1).map(|r| (rect.min.col..<rect.max.col + 1).map(|c| calc.display(s, refs.pos(c, r)))), "\t")
+    a.tasks.push(state.Copy(text))
+    a.clip = Some(state.Clip { text, doc: a.doc().id, rect, cells: rect.positions().map(|p| s.cell(p)), cut })
+}
+
+// Line endings may come back changed from the system's clipboard.
+fn settled(s: Str) -> Str {
+    let mut t = s.replace("\r\n", "\n")
+    while t.ends_with("\n") { t = t.slice(0, t.len() - 1) }
+    t
+}
+
+pub fn paste(mut a: state.App, text: Str) {
+    edit.commit(mut a)
+    let at = a.sel().rect()
+    let clip = if let Some(c) = a.clip && settled(text) == settled(c.text) { Some(c) } else { None }
+    // A copy pastes again and again; a cut moves its cells once.
+    a.clip = if clip?.cut ?? true { None } else { clip }
+    let landed = match clip {
+        Some(c) => paste_cells(mut a, at, c),
+        None => paste_text(mut a, at, text),
+    }
+    a.choose(landed.min, landed.max)
+}
+
+// As much of a block as the largest sheet has room for.
+fn fitting(at: refs.Pos, cols: Int, rows: Int) -> refs.Rect {
+    refs.rect(at, refs.pos((at.col + cols - 1).min(refs.max_cols() - 1), (at.row + rows - 1).min(refs.max_rows() - 1)))
+}
+
+fn paste_cells(mut a: state.App, at: refs.Rect, c: state.Clip) -> refs.Rect {
+    let (w, h) = (c.rect.cols(), c.rect.rows())
+    // A copy repeats to fill a selection that is a multiple of its size.
+    let whole = a.sheet().trim(at)
+    let tiles = !c.cut && whole.cols() % w == 0 && whole.rows() % h == 0
+    let dst = if tiles { refs.rect(at.min, whole.max) } else { fitting(at.min, w, h) }
+    let moves = c.cut && c.doc == a.doc().id
+    let src = c.rect
+    a.change(|mut s: sheet.Sheet| {
+        if moves {
+            for p in src.positions() { s.put(p, sheet.blank()) }
+        }
+        for p in dst.positions() {
+            let (dc, dr) = ((p.col - dst.min.col) % w, (p.row - dst.min.row) % h)
+            let mut cell = c.cells[dr * w + dc]
+            if cell.is_formula() && !moves { cell.input = parse.shift_input(cell.input, p.col - src.min.col - dc, p.row - src.min.row - dr) }
+            s.put(p, cell)
+        }
+    })
+    dst
+}
+
+fn paste_text(mut a: state.App, at: refs.Rect, text: Str) -> refs.Rect {
+    let rows = delimited.read(text, "\t")
+    let w = (rows.map(|r| r.len()).max() ?? 1).max(1)
+    // One copied value fills the whole selection.
+    if rows.len() == 1 && w == 1 {
+        let dst = a.sheet().trim(at)
+        a.change(|mut s: sheet.Sheet| {
+            for p in dst.positions() { s.enter(p, rows[0][0]) }
+        })
+        return dst
+    }
+    let dst = fitting(at.min, w, rows.len().max(1))
+    a.change(|mut s: sheet.Sheet| {
+        for (r, row) in rows.take(dst.rows()).with_index() {
+            for (c, input) in row.take(dst.cols()).with_index() { s.enter(refs.pos(dst.min.col + c, dst.min.row + r), input) }
+        }
+    })
+    dst
+}
+
+// The table as shown, for other spreadsheets.
+fn csv(a: state.App) -> Str {
+    let s = a.sheet()
+    let (cols, rows) = s.used()
+    delimited.write((0..<rows).map(|r| (0..<cols).map(|c| a.calc.display(s, refs.pos(c, r)))), ",")
+}
+
+// A new table of what a file holds.
+pub fn import(mut a: state.App, name: Str, text: Str) {
+    let sep = if name.to_lower().ends_with(".csv") { "," } else { "\t" }
+    let mut s = sheet.new()
+    for (r, row) in delimited.read(text, sep).take(refs.max_rows()).with_index() {
+        for (c, input) in row.take(refs.max_cols()).with_index() {
+            if input != "" { s.enter(refs.pos(c, r), input) }
+        }
+    }
+    s.header = true
+    let dot = name.last_index_of(".") ?? name.len()
+    tables.make(mut a, name.slice(0, dot), s)
+}
+
+fn at(a1: Str) -> refs.Pos { parse.references("=" + a1)[0].0.rect().min }
+
+fn blank() -> state.App {
+    let mut a = state.launch(None, 5_000_000_000, 0)
+    tables.make(mut a, "", sheet.new())
+    a
+}
+
+fn press(mut a: state.App, keys: Str) {
+    for k in keys.split(" ") {
+        let shift = k.starts_with("shift+")
+        let command = k.starts_with("cmd+")
+        key(mut a, k.replace("shift+", "").replace("cmd+", ""), { no_mods() with shift: shift, command: command })
+        // the field over the cell takes what the app leaves
+        if let Some(e) = a.editing && k.len() == 1 && e.text != k { edit.typed(mut a, e.text + k, e.text.len() + 1, e.text.len() + 1) }
+    }
+}
+
+fn inputs(a: state.App, cells: Str) -> List[Str] { cells.split(" ").map(|c| a.sheet().input(at(c))) }
+
+test "typing, Return and Tab" {
+    let mut a = blank()
+    press(mut a, "1 Tab 2 Tab 3 Enter 4 Enter")
+    assert_eq(inputs(a, "A1 B1 C1 A2"), ["1", "2", "3", "4"])
+    assert_eq(a.sel().active, at("A3"))
+    press(mut a, "5 Escape shift+Up shift+Right Backspace")
+    assert_eq(inputs(a, "A1 B1 A2 A3"), ["1", "2", "", ""])
+}
+
+test "arrows in a formula point at cells" {
+    let mut a = blank()
+    press(mut a, "7 Enter 8 Enter =")
+    assert(claims(a).contains("Up"))
+    press(mut a, "Up")
+    assert_eq(a.editing?.text, Some("=A2"))
+    press(mut a, "shift+Up")
+    assert_eq(a.editing?.text, Some("=A1:A2"))
+    press(mut a, "Escape")
+    a.choose(at("B1"), at("B1"))
+    let _ = command(mut a, "sum")
+    assert_eq(a.editing?.text, Some("=SUM("))
+}
+
+test "totals go under what is chosen" {
+    let mut a = blank()
+    press(mut a, "7 Tab x Enter 8 Enter")
+    a.choose(at("A1"), at("B2"))
+    assert(command(mut a, "sum"))
+    assert_eq(inputs(a, "A3 B3"), ["=SUM(A1:A2)", ""])
+    press(mut a, "Down")
+    a.choose(at("A4"), at("A4"))
+    let _ = command(mut a, "average")
+    assert_eq(a.editing?.text, Some("=AVERAGE(A1:A3)"))
+}
+
+test "copy shifts formulas, cut moves them, and other programs' text is read" {
+    let mut a = blank()
+    for (p, s) in [("A1", "2"), ("A2", "3"), ("B1", "=A1*10")] { a.change(|mut x: sheet.Sheet| x.enter(at(p), s)) }
+    a.choose(at("B1"), at("B1"))
+    let _ = command(mut a, "copy")
+    assert_eq(a.tasks, [state.Copy("20")])
+    a.choose(at("B2"), at("B3"))
+    paste(mut a, "20\n")
+    assert_eq(inputs(a, "B2 B3"), ["=A2*10", "=A3*10"])
+    a.choose(at("B2"), at("B2"))
+    let _ = command(mut a, "cut")
+    a.choose(at("D5"), at("D5"))
+    paste(mut a, "30")
+    assert_eq(inputs(a, "B2 D5"), ["", "=A2*10"])
+    assert(a.clip.is_none())
+    paste(mut a, "a\tb\r\nc\td\r\n")
+    assert_eq(inputs(a, "D5 E5 D6 E6"), ["a", "b", "c", "d"])
+    assert_eq(a.sel().rect().name(), "D5:E6")
+}
+
+test "rows, styles, colors, sorting and files" {
+    let mut a = blank()
+    import(mut a, "Trips.2026.csv", "City,Cost\nRome,$30\nOslo,$20\n")
+    assert_eq((a.doc().title, a.sheet().header), ("Trips.2026", true))
+    a.choose(at("B2"), at("B2"))
+    for c in ["sort-up", "bold", "fill:Green", "color:Sky 400", "more-decimals", "row-above"] { assert(command(mut a, c)) }
+    assert_eq(inputs(a, "A1 A2 A3 A4"), ["City", "", "Oslo", "Rome"])
+    let st = a.sheet().style(at("B3"))
+    assert_eq((st.bold, st.fill, st.decimals), (true, Some(tint.Green), Some(3)))
+    assert(st.color.is_some())
+    let _ = command(mut a, "export")
+    assert_eq(a.tasks.last(), Some(state.Export("Trips.2026.csv", "City,Cost\n,\nOslo,$20.000\nRome,$30.00")))
+    let _ = command(mut a, "delete-rows")
+    assert_eq(inputs(a, "A1 A2 A3"), ["City", "Oslo", "Rome"])
+    assert(!command(mut a, "dance"))
+}
