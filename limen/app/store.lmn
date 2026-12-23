@@ -109,9 +109,11 @@ fn quick(id: Str, text: Str) -> Option[Doc] {
         if byte(after) != 34 || !on_sheet(col, row) { return None }
         i = after + 1
         let mut plain = true
-        while byte(i) != 34 {
+        while true {
             if i >= b.len() { return None }
-            if byte(i) == 92 {
+            let c = b[i]
+            if c == 34 { break }
+            if c == 92 {
                 plain = false
                 i = i + 1
             }
@@ -120,14 +122,15 @@ fn quick(id: Str, text: Str) -> Option[Doc] {
         let input: Str = if plain { text.slice(after + 1, i) } else { json.decode(text.slice(after, i + 1)).ok()? }
         if byte(i + 1) != 44 || byte(i + 2) != 123 { return None }
         let from = i + 2
-        let mut deep = 0
-        i = from
-        while true {
-            if byte(i) == 123 { deep = deep + 1 }
-            if byte(i) == 125 { deep = deep - 1 }
-            i = i + 1
-            if deep == 0 { break }
+        // most cells are plain
+        let mut deep = if byte(from + 1) == 125 { 0 } else { 1 }
+        i = if deep == 0 { from + 2 } else { from + 1 }
+        while deep > 0 {
             if i >= b.len() { return None }
+            let c = b[i]
+            if c == 123 { deep = deep + 1 }
+            if c == 125 { deep = deep - 1 }
+            i = i + 1
         }
         let style = if i == from + 2 { sheet.plain() } else {
             let said = text.slice(from, i)

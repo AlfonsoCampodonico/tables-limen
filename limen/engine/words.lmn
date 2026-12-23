@@ -46,7 +46,12 @@ pub fn is_space(c: Str) -> Bool {
     }
 }
 
-pub fn trim(s: Str) -> Str { trim_end(trim_start(s)) }
+pub fn trim(s: Str) -> Str {
+    let b = s.to_bytes()
+    let seen = |c: Int| c > 32 && c < 127
+    // most have nothing to trim
+    if !b.is_empty() && seen(b[0]) && seen(b[b.len() - 1]) { s } else { trim_end(trim_start(s)) }
+}
 
 fn trim_start(s: Str) -> Str {
     if is_ascii(s) {

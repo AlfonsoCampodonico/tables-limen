@@ -223,8 +223,17 @@ pub fn parse(src: Str) -> value.Res[Expr] {
 
 fn peek(self: Parser) -> Option[Tok] { self.toks.get(self.i)?.tok }
 
+// The operator that comes next, if one does.
+fn sign(self: Parser) -> Option[Op] {
+    if self.i >= self.toks.len() { return None }
+    match self.toks[self.i].tok {
+        TOp(op) => Some(op),
+        _ => None,
+    }
+}
+
 fn eat(mut self: Parser, tok: Tok) -> Bool {
-    let hit = self.peek() == Some(tok)
+    let hit = self.i < self.toks.len() && self.toks[self.i].tok == tok
     if hit { self.i = self.i + 1 }
     hit
 }
@@ -242,7 +251,7 @@ fn binds(op: Op) -> Int {
 fn binary(mut self: Parser, min: Int) -> value.Res[Expr] {
     let mut left = self.unary()?
     let mut links = 0
-    while let Some(TOp(op)) = self.peek() && binds(op) > min {
+    while let Some(op) = self.sign() && binds(op) > min {
         links = links + 1
         if links > 256 { return Err(value.Broken) }
         self.i = self.i + 1
@@ -255,14 +264,20 @@ fn binary(mut self: Parser, min: Int) -> value.Res[Expr] {
 fn unary(mut self: Parser) -> value.Res[Expr] {
     self.depth = self.depth + 1
     if self.depth > max_depth() { return Err(value.Broken) }
-    let e = if self.eat(TOp(Sub)) {
-        Neg(self.unary()?)
-    } else if self.eat(TOp(Add)) {
-        Plus(self.unary()?)
-    } else {
-        let mut inner = self.primary()?
-        while self.eat(TPercent) { inner = Hundredth(inner) }
-        inner
+    let e = match self.sign() {
+        Some(Sub) => {
+            self.i = self.i + 1
+            Neg(self.unary()?)
+        },
+        Some(Add) => {
+            self.i = self.i + 1
+            Plus(self.unary()?)
+        },
+        _ => {
+            let mut inner = self.primary()?
+            while self.eat(TPercent) { inner = Hundredth(inner) }
+            inner
+        },
     }
     self.depth = self.depth - 1
     Ok(e)

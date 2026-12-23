@@ -155,6 +155,7 @@ pub enum Format {
 // as a percentage.
 pub fn read(input: Str) -> (Value, Format) {
     if input.is_empty() { return (Empty, Auto) }
+    if let Some(n) = short(input) { return (Num(n), Auto) }
     let s = words.trim(input)
     if s.is_empty() { return (Words(input), Auto) }
     if input.starts_with("'") { return (Words(input.slice(1, input.len())), Auto) }
@@ -186,6 +187,29 @@ pub fn read(input: Str) -> (Value, Format) {
         Some(serial) => (Num(serial), Date),
         None => (Words(input), Auto),
     }
+}
+
+// A number of digits alone, or with one point among them, as most are. So few
+// that the digits and the power of ten are both exact, and so their quotient
+// is the number nearest to what is written.
+fn short(s: Str) -> Option[Float] {
+    let b = s.to_bytes()
+    if b.len() > 16 || b[0] < 48 || b[0] > 57 { return None }
+    let mut n = 0
+    let mut parts = 0
+    for i in 0..<b.len() {
+        let c = b[i]
+        if c >= 48 && c <= 57 {
+            n = n * 10 + (c - 48)
+            parts = parts * 10
+        } else if c == 46 && parts == 0 {
+            parts = 1
+        } else {
+            return None
+        }
+    }
+    if n >= 1_000_000_000_000_000 { return None }
+    Some(if parts > 1 { n.to_float() / parts.to_float() } else { n.to_float() })
 }
 
 // The bytes of the plain decimal at `from`: `12`, `1.5`, `.5`, `2e3`.
