@@ -337,18 +337,8 @@ fn marks(a: state.App, l: Layer) -> List[ui.Shape] {
     out
 }
 
-// The fill handle, which hangs over the cell's corner, or the two corners a
-// finger can take.
+// The fill handle, which hangs over the cell's corner.
 fn grip(a: state.App, l: Layer) -> List[ui.Shape] {
-    if let Some(r) = pointer.corners(a) {
-        let mut out: List[ui.Shape] = []
-        for (p, far) in [(r.min, 0.0), (r.max, 1.0)] {
-            let Some((x, y, w, h)) = block(a, l, refs.cell(p)) else { continue }
-            let (cx, cy) = (x + w * far, y + h * far)
-            out = out + [ui.Disc(cx, cy, 7.0, ui.Paper), ui.Disc(cx, cy, 5.5, green())]
-        }
-        return out
-    }
     let Some(p) = pointer.handle(a) else { return [] }
     let Some((x, y, w, h)) = block(a, l, refs.cell(p)) else { return [] }
     [ui.Disc(x + w, y + h, 5.0, ui.Paper), ui.Disc(x + w, y + h, 3.5, green())]
@@ -402,6 +392,8 @@ fn cells(a: state.App) -> List[ui.Shape] {
     out.push(ui.Box(0.0, top - 1.0, v.width, 1.0, edge_ink()))
     out.push(ui.Box(gutter - 1.0, 0.0, 1.0, v.height, edge_ink()))
     if s.header { out.push(ui.Within(gutter, head, v.width - gutter, grid.row_h() + 6.0, grip(a, Layer { rows: (0, 1), top: head, left }))) }
+    // the corners a finger can take, whole at the grid's edges too
+    for (x, y) in pointer.taken(a).map(|c| c.0) { out = out + [ui.Disc(x, y, 7.0, ui.Paper), ui.Disc(x, y, 5.5, green())] }
     out = out + scroll_bars(a, top)
     out
 }

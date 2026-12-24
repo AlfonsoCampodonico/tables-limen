@@ -27,7 +27,7 @@ fn on_handle(a: state.App, x: Float, y: Float) -> Bool {
 // The block whose first and last corner a finger can take: what is chosen, or
 // what was last pointed at in the formula being written. Whole rows and
 // columns have none.
-pub fn corners(a: state.App) -> Option[refs.Rect] {
+fn corners(a: state.App) -> Option[refs.Rect] {
     if !a.phone { return None }
     if let Some(e) = a.editing {
         return if e.pointed.is_some() && edit.can_point(a) { Some(refs.rect(e.point.0, e.point.1)) } else { None }
@@ -37,7 +37,7 @@ pub fn corners(a: state.App) -> Option[refs.Rect] {
 }
 
 // Those of the corners in sight: where each is, its cell, and the one across.
-fn taken(a: state.App) -> List[((Float, Float), refs.Pos, refs.Pos)] {
+pub fn taken(a: state.App) -> List[((Float, Float), refs.Pos, refs.Pos)] {
     let Some(r) = corners(a) else { return [] }
     let s = a.sheet()
     let (x0, y0) = grid.corner(s, a.view, r.min)
