@@ -3,6 +3,8 @@
 //
 //   tables          opens the window
 //   tables mcp      is a Model Context Protocol server, for local agents
+//
+// `limen build --target ios-simulator` makes an app for iPhone and iPad of it.
 use app/agent
 use app/edit
 use app/mcp
@@ -122,6 +124,8 @@ fn main(root: Root) -> Result[(), IoError] {
     // the window's side starts while the tables are read
     ui.soon(root.ui, "Tables")?
     let mut first = state.launch(store.load(fs, now(clock))?, now(clock), ahead(clock))
+    first.phone = platform.os == Ios
+    let phone = first.phone
     let changes: Chan[Unwritten] = channel(64)
     changes.send(taken(mut first))
     let inbox: Chan[window.Msg] = channel(16)
@@ -141,17 +145,20 @@ fn main(root: Root) -> Result[(), IoError] {
                     }
                 }
             })
-            g.go(|| {
-                let ask = |tool: Str, args: json.Value| {
-                    let answer: Chan[agent.Reply] = channel(1)
-                    inbox.send(window.Call(tool, args, |r| answer.send(r)))
-                    select {
-                        r = answer.recv() => r ?? Err("Tables closed before it answered."),
-                        clock.after(mcp.answer_ms()) => Err("Tables is busy, perhaps with a dialog open."),
+            // no agent runs on a phone
+            if !phone {
+                g.go(|| {
+                    let ask = |tool: Str, args: json.Value| {
+                        let answer: Chan[agent.Reply] = channel(1)
+                        inbox.send(window.Call(tool, args, |r| answer.send(r)))
+                        select {
+                            r = answer.recv() => r ?? Err("Tables closed before it answered."),
+                            clock.after(mcp.answer_ms()) => Err("Tables is busy, perhaps with a dialog open."),
+                        }
                     }
-                }
-                if let Err(e) = mcp.take(root.listen, fs, root.rand, clock, ask) { inbox.send(window.Trouble("Agents can’t reach Tables: {e}")) }
-            })
+                    if let Err(e) = mcp.take(root.listen, fs, root.rand, clock, ask) { inbox.send(window.Trouble("Agents can’t reach Tables: {e}")) }
+                })
+            }
             let step = |mut a: state.App, m: window.Msg| {
                 a.now = now(clock)
                 window.step(mut a, m)

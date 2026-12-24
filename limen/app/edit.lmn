@@ -98,7 +98,7 @@ pub fn completions(a: state.App) -> List[catalog.Function] {
         }
         common.len()
     }
-    catalog.all().filter(|f| f.name.starts_with(word)).sort_by(place).take(7)
+    catalog.all().filter(|f| f.name.starts_with(word)).sort_by(place).take(if a.phone { 4 } else { 7 })
 }
 
 // The function whose arguments the caret is among.

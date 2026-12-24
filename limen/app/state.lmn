@@ -32,8 +32,19 @@ pub enum Hold {
     // Writing a reference into the formula being edited.
     Pointing(refs.Pos),
     Filling(refs.Rect),
+    // A corner of what is chosen, held by a finger.
+    Taking(Grab),
     // A column's edge: the column, its width before, and where it was pressed.
     Resizing(Int, Float, Float),
+}
+
+// A corner that a finger holds: the cell across from it, where the finger was
+// put, how far the corner's cell is from there, and whether it has moved.
+pub struct Grab {
+    pub from: refs.Pos,
+    pub at: (Float, Float),
+    pub off: (Float, Float),
+    pub moved: Bool,
 }
 
 // Where a cell is being edited.
@@ -113,6 +124,12 @@ pub struct App {
     pub unsaved: List[Str],
     pub purged: List[Str],
     pub deleted_changed: Bool,
+    // On a phone or a tablet: the list of tables is a screen, and so is the
+    // table gone into from there.
+    pub phone: Bool,
+    pub inside: Bool,
+    // the table's new name is being asked for
+    pub renaming: Bool,
     // What went wrong last, for the line under the grid.
     pub trouble: Str,
 }
@@ -146,6 +163,9 @@ pub fn launch(saved: Option[store.Loaded], now: Int, ahead: Int) -> App {
         unsaved: if saved.is_none() { docs.map(|d| d.id) } else { [] },
         purged: [],
         deleted_changed: false,
+        phone: false,
+        inside: false,
+        renaming: false,
         trouble: if let Some(l) = saved && !l.unread.is_empty() { "Not a table: {l.unread.join(", ")}" } else { "" },
     }
     a.show(0)
