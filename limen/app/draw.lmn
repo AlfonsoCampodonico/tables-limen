@@ -16,16 +16,22 @@ use engine/words
 use ui
 
 // The table's title, and under it what the active cell holds, are over the
-// grid.
-pub fn title_h() -> Float { 40.0 }
+// grid. A phone has the title in the bar of its screen.
+pub fn title_h(a: state.App) -> Float {
+    if a.phone { 0.0 } else { 40.0 }
+}
 
-fn bar_h() -> Float { 30.0 }
+fn bar_h() -> Float {
+    if platform.os == Ios { 40.0 } else { 30.0 }
+}
 
 // Where the grid begins.
-pub fn top_h() -> Float { title_h() + bar_h() }
+pub fn top_h(a: state.App) -> Float { title_h(a) + bar_h() }
 
 // Where its text starts.
-fn bar_x() -> Float { 96.0 }
+fn bar_x() -> Float {
+    if platform.os == Ios { 80.0 } else { 96.0 }
+}
 
 fn pad() -> Float { 7.0 }
 
@@ -372,6 +378,7 @@ fn cells(a: state.App) -> List[ui.Shape] {
     for c in band.cols.0..<band.cols.1 {
         for t in heading(col_left(a, body, c), 0.0, s.width(c), head, refs.col_name(c), c >= sel.min.col && c <= sel.max.col) { over.push(t) }
     }
+    if let Some(x) = pointer.edge(a) { over.push(ui.Box(still(x) - 3.0, 6.0, 5.0, head - 12.0, green())) }
     letters.push(ui.Within(gutter, 0.0, v.width - gutter, head, over))
     out.push(ui.Placed(0.0, 0.0, ui.picture(v.width, head, letters)))
     if s.header {
@@ -385,6 +392,8 @@ fn cells(a: state.App) -> List[ui.Shape] {
     out.push(ui.Box(0.0, top - 1.0, v.width, 1.0, edge_ink()))
     out.push(ui.Box(gutter - 1.0, 0.0, 1.0, v.height, edge_ink()))
     if s.header { out.push(ui.Within(gutter, head, v.width - gutter, grid.row_h() + 6.0, grip(a, Layer { rows: (0, 1), top: head, left }))) }
+    // the corners a finger can take, whole at the grid's edges too
+    for (x, y) in pointer.taken(a).map(|c| c.0) { out = out + [ui.Disc(x, y, 7.0, ui.Paper), ui.Disc(x, y, 5.5, green())] }
     out = out + scroll_bars(a, top)
     out
 }
@@ -427,36 +436,39 @@ fn lowered(shapes: List[ui.Shape], dy: Float) -> List[ui.Shape] {
 
 fn bar(a: state.App) -> List[ui.Shape] {
     let sel = a.sel()
-    let middle = title_h() + bar_h() / 2.0
+    let middle = title_h(a) + bar_h() / 2.0
     let wide = a.view.width
     let mut out = [
-        ui.Box(0.0, 0.0, wide, top_h(), ui.Paper),
-        ui.Box(0.0, title_h() - 1.0, wide, 1.0, edge_ink()),
-        ui.Box(0.0, top_h() - 1.0, wide, 1.0, edge_ink()),
+        ui.Box(0.0, 0.0, wide, top_h(a), ui.Paper),
+        ui.Box(0.0, title_h(a) - 1.0, wide, 1.0, edge_ink()),
+        ui.Box(0.0, top_h(a) - 1.0, wide, 1.0, edge_ink()),
         ui.Lettered(14.0, middle, a.sheet().trim(sel.rect()).name(), 12.0, false, false, ui.Beside, ui.Faint),
-        ui.Box(bar_x() - 10.0, title_h() + 7.0, 1.0, bar_h() - 14.0, edge_ink()),
+        ui.Box(bar_x() - 10.0, title_h(a) + 7.0, 1.0, bar_h() - 14.0, edge_ink()),
     ]
-    if a.naming.is_none() {
+    if a.naming.is_none() && !a.phone {
         let (title, ink) = if a.title == "" { ("Untitled", ui.Faint) } else { (a.title, ui.Plain) }
-        out.push(ui.Within(0.0, 0.0, wide - 14.0, title_h(), [ui.Lettered(14.0, title_h() / 2.0, title, 15.0, true, false, ui.Beside, ink)]))
+        out.push(ui.Within(0.0, 0.0, wide - 14.0, title_h(a), [ui.Lettered(14.0, title_h(a) / 2.0, title, 15.0, true, false, ui.Beside, ink)]))
     }
     if a.editing?.place != Some(state.InBar) {
         let text = a.editing?.text ?? a.sheet().input(sel.active)
         let line = words.split_once(text, "\n")?.0 ?? text
-        out.push(ui.Within(bar_x(), title_h(), wide - bar_x(), bar_h(), [ui.Lettered(bar_x(), middle, line, 13.0, false, false, ui.Beside, ui.Plain)]))
+        out.push(ui.Within(bar_x(), title_h(a), wide - bar_x(), bar_h(), [ui.Lettered(bar_x(), middle, line, 13.0, false, false, ui.Beside, ui.Plain)]))
     }
     out
 }
 
 // Where the field over the drawing is: its left, top and width.
 fn field_at(a: state.App, e: state.Editing) -> (Float, Float, Float) {
-    if e.place == state.InBar { return (bar_x() - 6.0, title_h() + 2.0, a.view.width - bar_x() - 2.0) }
+    if e.place == state.InBar { return (bar_x() - 6.0, title_h(a) + (bar_h() - grid.row_h()) / 2.0, a.view.width - bar_x() - 2.0) }
     let (x, y) = grid.corner(a.sheet(), a.view, e.pos)
     // grows with its text, to the edge of the view
     let want = grid.text_width(e.text, a.sheet().style(e.pos).bold) + 2.0 * pad() + 16.0
     let w = grid.most(grid.least(want, a.view.width - 8.0 - x), a.sheet().width(e.pos.col))
-    (x, y + top_h(), w)
+    (x, y + top_h(a), w)
 }
+
+// What a phone's keyboard lacks, or has far away: the buttons over it.
+fn strip() -> List[Str] { ["Done", "Escape", "Tab", "=", "+", "-", "*", "/", "(", ")", ":", ",", "$", "%"] }
 
 fn editor(a: state.App, takes: List[Str]) -> Option[ui.Edit] {
     if let Some((from, to)) = a.naming { return Some({ ui.edit(12.0, 9.0, a.view.width - 26.0, 22.0, a.title, from, to) with bold: true, takes: ["Enter", "Tab", "Escape"] }) }
@@ -464,8 +476,8 @@ fn editor(a: state.App, takes: List[Str]) -> Option[ui.Edit] {
     let (x, y, w) = field_at(a, e)
     let style = a.sheet().style(e.pos)
     let in_cell = e.place == state.InCell
-    let field = ui.edit(x + 4.0, y + 3.0, w - 8.0, 20.0, e.text, e.from, e.to)
-    Some({ field with bold: in_cell && style.bold, italic: in_cell && style.italic, takes: takes })
+    let field = ui.edit(x + 4.0, y + (grid.row_h() - 20.0) / 2.0, w - 8.0, 20.0, e.text, e.from, e.to)
+    Some({ field with bold: in_cell && style.bold, italic: in_cell && style.italic, takes: takes, strip: if a.phone { strip() } else { [] } })
 }
 
 // The names that would complete the word at the caret: where their list is,
@@ -474,11 +486,24 @@ pub fn options(a: state.App) -> Option[(Float, Float, List[Str])] {
     let e = a.editing?
     let found = edit.completions(a)
     if found.is_empty() { return None }
-    let (x, y, _) = field_at(a, e)
-    Some((x, y + 30.0, found.map(|f| "{f.name}({f.args})")))
+    let lines = found.map(|f| "{f.name}({f.args})")
+    let (x, y) = under(a, e, panel_width(lines), lines.len().to_float() * option_h())
+    Some((x, y, lines))
 }
 
-fn option_h() -> Float { 22.0 }
+// Where something so large goes: under the field, or on a phone, whose
+// keyboard leaves little room, where all of it shows.
+fn under(a: state.App, e: state.Editing, w: Float, h: Float) -> (Float, Float) {
+    let (x, y, _) = field_at(a, e)
+    let below = y + grid.row_h() + 4.0
+    if !a.phone { return (x, below) }
+    let above = y - h - 4.0
+    (grid.most(grid.least(x, a.view.width - w - 4.0), 4.0), if below + h > top_h(a) + a.view.height && above >= top_h(a) { above } else { below })
+}
+
+fn option_h() -> Float {
+    if platform.os == Ios { 36.0 } else { 22.0 }
+}
 
 // The option under a point.
 pub fn option_at(a: state.App, x: Float, y: Float) -> Option[Int] {
@@ -516,25 +541,25 @@ fn help(a: state.App) -> List[ui.Shape] {
         return out
     }
     let Some(f) = edit.signature(a) else { return [] }
-    let (x, y, _) = field_at(a, e)
     let line = "{f.name}({f.args})"
     let w = grid.most(grid.text_width(line, true), grid.text_width(f.help, false)) + 24.0
-    panel(x, y + 30.0, w, 42.0, 6.0) + [
-        ui.Lettered(x + 10.0, y + 43.0, line, 12.0, true, false, ui.Beside, ui.Plain),
-        ui.Lettered(x + 10.0, y + 60.0, f.help, 12.0, false, false, ui.Beside, ui.Faint),
+    let (x, y) = under(a, e, w, 42.0)
+    panel(x, y, w, 42.0, 6.0) + [
+        ui.Lettered(x + 10.0, y + 13.0, line, 12.0, true, false, ui.Beside, ui.Plain),
+        ui.Lettered(x + 10.0, y + 30.0, f.help, 12.0, false, false, ui.Beside, ui.Faint),
     ]
 }
 
 // The whole drawing. `takes` are the keys the app wants before the field.
 pub fn board(a: state.App, takes: List[Str]) -> ui.Board {
-    let mut out = lowered(cells(a) + totals(a), top_h())
-    out.push(ui.Placed(0.0, 0.0, ui.picture(a.view.width, top_h(), bar(a))))
+    let mut out = lowered(cells(a) + totals(a), top_h(a))
+    out.push(ui.Placed(0.0, 0.0, ui.picture(a.view.width, top_h(a), bar(a))))
     if let Some(e) = a.editing {
         let (x, y, w) = field_at(a, e)
         out.push(ui.Box(x, y, w, grid.row_h(), ui.Paper))
         out.push(frame(x, y, w, grid.row_h(), 2.0, green()))
     }
-    { ui.board(out + help(a)) with edit: editor(a, takes) }
+    { ui.board(out + help(a)) with edit: editor(a, takes), grips: pointer.grips(a).map(|g| (g.0, g.1 + top_h(a), g.2, g.3)) }
 }
 
 // What is said of the selection, or what went wrong: names, each with what

@@ -106,6 +106,7 @@ pub fn claims(a: state.App) -> List[Str] {
     let Some(e) = a.editing else { return [] }
     let mut out = ["Enter", "Tab", "Escape", "F2", "F4"]
     let options = !edit.completions(a).is_empty()
+    if a.phone { out.push("Done") }
     if options { out = out + ["Up", "Down"] }
     if e.fresh && e.place == state.InCell && (edit.can_point(a) || !e.text.starts_with("=")) {
         out = out + ["Left", "Right"]
@@ -114,20 +115,30 @@ pub fn claims(a: state.App) -> List[Str] {
     out
 }
 
+// On a phone the next cell is edited at once, so its keyboard stays.
+fn type_on(mut a: state.App) {
+    if !a.phone { return }
+    let empty = a.sheet().input(a.sel().active) == ""
+    edit.begin(mut a, state.InCell, if empty { Some("") } else { None })
+}
+
 fn edit_key(mut a: state.App, name: Str, mods: Mods) {
     let Some(e) = a.editing else { return }
     let options = edit.completions(a)
     let pick = e.pick.min((options.len() - 1).max(0))
     match name {
         "Escape" => { a.editing = None },
+        "Done" => edit.commit(mut a),
         "Enter" | "Tab" if !options.is_empty() && !mods.shift => edit.complete(mut a, options[pick]),
         "Enter" => {
             edit.commit(mut a)
             next_row(mut a, mods.shift)
+            type_on(mut a)
         },
         "Tab" => {
             edit.commit(mut a)
             next_col(mut a, mods.shift)
+            type_on(mut a)
         },
         "Down" if !options.is_empty() => { a.editing = Some({ e with pick: (pick + 1) % options.len() }) },
         "Up" if !options.is_empty() => { a.editing = Some({ e with pick: (pick + options.len() - 1) % options.len() }) },

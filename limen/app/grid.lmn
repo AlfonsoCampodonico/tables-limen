@@ -3,13 +3,20 @@
 use engine/refs
 use engine/sheet
 
-pub fn row_h() -> Float { 26.0 }
+// Higher where fingers are to hit it.
+pub fn row_h() -> Float {
+    if platform.os == Ios { 34.0 } else { 26.0 }
+}
 
 // The strip of column letters.
-pub fn head_h() -> Float { 24.0 }
+pub fn head_h() -> Float {
+    if platform.os == Ios { 28.0 } else { 24.0 }
+}
 
 // The strip of row numbers.
-pub fn gutter() -> Float { 44.0 }
+pub fn gutter() -> Float {
+    if platform.os == Ios { 36.0 } else { 44.0 }
+}
 
 pub fn most(a: Float, b: Float) -> Float {
     if a > b { a } else { b }

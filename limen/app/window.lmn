@@ -4,6 +4,7 @@ use app/agent
 use app/commands
 use app/draw
 use app/edit
+use app/grid
 use app/listing
 use app/pointer
 use app/state
@@ -26,6 +27,11 @@ pub enum Msg {
     Pasted(Str),
     Picked(Str, Str),
     Trouble(Str),
+    // on a phone: back to the list, the name that was written or None, and
+    // whether the app is put aside
+    Back,
+    Named(Option[Str]),
+    Aside(Bool),
     // an agent's call, and where its answer goes
     Call(Str, json.Value, fn(agent.Reply) -> ()),
 }
@@ -190,16 +196,77 @@ fn tools() -> List[ui.Tool[Msg]] {
     ]
 }
 
+// The menu of a finger held still, which has little room.
+fn finger_menu(a: state.App) -> List[ui.Entry[Msg]] {
+    [
+        item("Cut", "", "cut"),
+        item("Copy", "", "copy"),
+        item("Paste", "", "paste"),
+        item("Clear", "", "clear"),
+        ui.Line,
+        item("Fill Down", "", "fill-down"),
+        item("Fill Right", "", "fill-right"),
+        ui.Line,
+        ui.Submenu(ui.Menu("Insert", inserts())),
+        ui.Submenu(ui.Menu("Delete", deletes(a))),
+        ui.Submenu(ui.Menu("Sort", sorts(a))),
+    ]
+}
+
+fn cells(a: state.App, menu: List[ui.Entry[Msg]]) -> ui.Node[Msg] { ui.Canvas(draw.board(a, commands.claims(a)), "Cells", menu, |i| Hear(i)) }
+
+fn places(a: state.App, listed: List[store.Doc]) -> List[ui.Place] { listed.map(|d| ui.Noted(name(d), "{listing.when(a, d.modified)}   {listing.preview(a, d)}")) }
+
+// The table's own screen.
+fn table(a: state.App) -> ui.Node[Msg] {
+    let can = |on: Bool, icon: ui.Icon, text: Str, id: Str| if on { ui.Action(icon, text, Do(id)) } else { ui.NoAction(icon, text) }
+    let steps = [can(!a.doc().undo.is_empty(), ui.Undo, "Undo", "undo"), can(!a.doc().redo.is_empty(), ui.Redo, "Redo", "redo")]
+    // a tablet has room for the rest
+    let bar = if a.view.width > 700.0 { steps + tools().skip(4) } else { steps }
+    ui.Toolbar(bar, cells(a, finger_menu(a)))
+}
+
+// The menus of the table's screen, or of the list's.
+fn phone_menus(a: state.App) -> List[ui.Menu[Msg]] {
+    if a.inside {
+        return [ui.Menu("File", [
+            item("Rename…", "", "rename"),
+            item("Duplicate Table", "", "duplicate"),
+            ui.Line,
+            item("Export CSV…", "shift+E", "export"),
+            item("Copy Table as CSV", "", "copy-csv"),
+            ui.Line,
+            item("Delete Table", "", "delete"),
+        ])] + menus(a).skip(1)
+    }
+    let kept = a.deleted.map(|x| item("Recover “{name(x.doc)}”", "", "restore:{x.doc.id}"))
+    let gone = a.deleted.map(|x| item("Delete “{name(x.doc)}” for Good", "", "purge:{x.doc.id}"))
+    [ui.Menu("Tables", [
+        item("Import CSV…", "O", "import"),
+        off_unless(!kept.is_empty(), ui.Submenu(ui.Menu("Recently Deleted", kept + [ui.Line] + gone))),
+    ])]
+}
+
+// On a phone: the list of tables, and the one gone into over it.
+fn screens(a: state.App) -> ui.Node[Msg] {
+    let listed = a.listed()
+    let ids = listed.map(|d| d.id)
+    let list = if listed.is_empty() { ui.Note("No table has “{a.search.trim()}” in it.") } else { ui.Grow(ui.Listed(places(a, listed), None, |i| Do("open:{ids.get(i) ?? ""}"))) }
+    let over = if a.inside { [ui.Screen("table", name(a.doc()), Back, table(a))] } else { [] }
+    let home = ui.Stack(ui.Column(if a.trouble == "" { [list] } else { [ui.Note(a.trouble), list] }), over)
+    let all = ui.Away(|on| Aside(on), ui.Menus(phone_menus(a), ui.Toolbar([ui.Action(ui.Plus, "New Table", Do("new"))], ui.Searched(a.search, "Search", |s| Search(s), home))))
+    if a.renaming { ui.Naming(0, a.title, |s| Named(s), all) } else { all }
+}
+
 pub fn view(a: state.App) -> ui.Node[Msg] {
+    if a.phone { return screens(a) }
     let listed = a.listed()
     let ids = listed.map(|d| d.id)
     let mut at = -1
     for (i, id) in ids.with_index() {
         if id == a.doc().id { at = i }
     }
-    let places = listed.map(|d| ui.Noted(name(d), "{listing.when(a, d.modified)}   {listing.preview(a, d)}"))
-    let rest = ui.Canvas(draw.board(a, commands.claims(a)), "Cells", cell_menu(a), |i| Hear(i))
-    ui.Menus(menus(a), ui.Toolbar(tools(), ui.Sidebar(places, at, |i| Do("open:{ids.get(i) ?? ""}"), ui.Searched(a.search, "Search", |s| Search(s), rest))))
+    ui.Menus(menus(a), ui.Toolbar(tools(), ui.Sidebar(places(a, listed), at, |i| Do("open:{ids.get(i) ?? ""}"), ui.Searched(a.search, "Search", |s| Search(s), cells(a, cell_menu(a))))))
 }
 
 // What is typed in the title.
@@ -218,19 +285,21 @@ fn name_it(mut a: state.App, what: ui.Input) -> Bool {
 
 fn hear(mut a: state.App, what: ui.Input) {
     if a.naming.is_some() && name_it(mut a, what) { return }
-    let top = draw.top_h()
+    let top = draw.top_h(a)
     match what {
         ui.Sized(w, h) => {
             a.view.width = w
             a.view.height = h - top
             a.scroll(0.0, 0.0)
+            // a phone's keyboard may have come over the cell
+            if a.phone && let Some(e) = a.editing { a.reveal(e.pos) }
         },
         ui.Down(x, y, clicks, held) => {
             a.trouble = ""
             a.naming = None
             if let Some(i) = draw.option_at(a, x, y) {
                 edit.complete(mut a, edit.completions(a)[i])
-            } else if y < draw.title_h() {
+            } else if y < draw.title_h(a) {
                 edit.settle(mut a)
                 a.naming = Some((0, a.title.len()))
             } else if y < top {
@@ -262,12 +331,36 @@ fn act(mut a: state.App, m: Msg) {
     match m {
         Do(id) => {
             a.trouble = ""
+            if a.phone && id == "rename" {
+                a.renaming = true
+                return
+            }
             let _ = commands.command(mut a, id)
+            for way in ["open:", "restore:", "new", "duplicate"] {
+                if id.starts_with(way) { a.inside = true }
+            }
+            if id == "delete" { a.inside = false }
         },
+        Back => {
+            edit.settle(mut a)
+            a.inside = false
+        },
+        Named(s) => {
+            a.renaming = false
+            if let Some(s) = s {
+                a.title = s
+                edit.rename(mut a)
+            }
+        },
+        // it may not come back
+        Aside(on) => if on { edit.settle(mut a) },
         Search(s) => { a.search = s },
         Hear(what) => hear(mut a, what),
         Pasted(text) => commands.paste(mut a, text),
-        Picked(name, text) => commands.import(mut a, name, text),
+        Picked(name, text) => {
+            commands.import(mut a, name, text)
+            a.inside = true
+        },
         Trouble(why) => { a.trouble = why },
         Call(tool, args, answer) => answer(agent.call(mut a, tool, args)),
     }
@@ -330,4 +423,102 @@ test "an agent's call is answered" {
         None => false,
     })
     assert_eq(t.state.doc().id, "trip")
+}
+
+fn on_phone() -> ui.Trial[state.App, Msg] {
+    let mut t = ui.start({ state.launch(None, 5_000_000_000, 0) with phone: true }, view, step)
+    assert(t.choose("Reading List"))
+    assert(t.hear("Cells", ui.Sized(390.0, 700.0)))
+    t
+}
+
+fn tap(mut t: ui.Trial[state.App, Msg], x: Float, y: Float) {
+    assert(t.hear("Cells", ui.Down(x, y, 1, ui.held(false, false, false))))
+    assert(t.hear("Cells", ui.Up(x, y)))
+}
+
+// The middle of a cell of an unscrolled table.
+fn middle(a: state.App, p: refs.Pos) -> (Float, Float) {
+    let (x, y) = grid.corner(a.sheet(), a.view, p)
+    (x + a.sheet().width(p.col) / 2.0, y + grid.row_h() / 2.0 + draw.top_h(a))
+}
+
+test "on a phone a table is a screen over the list" {
+    let mut t = on_phone()
+    assert_eq((t.state.inside, t.state.doc().id), (true, "books"))
+    assert(t.menu("Rename…"))
+    assert(t.name(Some("Books")))
+    assert_eq((t.state.docs[0].title, t.state.renaming), ("Books", false))
+    assert(t.click("Back"))
+    assert(!t.state.inside)
+    assert(t.enter("Search", "lisbon"))
+    assert_eq(t.state.listed().len(), 1)
+    assert(t.enter("Search", ""))
+    assert(t.click("New Table"))
+    assert_eq((t.state.inside, t.state.docs.len()), (true, 5))
+    assert(t.menu("Delete Table"))
+    assert_eq((t.state.inside, t.state.docs.len()), (false, 4))
+}
+
+test "a finger chooses, edits, and takes the corners" {
+    let mut t = on_phone()
+    let (x, y) = middle(t.state, refs.pos(0, 4))
+    tap(mut t, x, y)
+    assert_eq((t.state.sel().active, t.state.editing.is_none()), (refs.pos(0, 4), true))
+    // the last corner, two rows down
+    let (gx, gy, w, h) = draw.board(t.state, []).grips[1]
+    let (gx, gy) = (gx + w / 2.0, gy + h / 2.0)
+    // a tap there is one on the cell under it
+    tap(mut t, gx - 10.0, gy + 5.0)
+    assert_eq(t.state.sel().active, refs.pos(0, 5))
+    tap(mut t, x, y)
+    assert(t.hear("Cells", ui.Down(gx, gy, 1, ui.held(false, false, false))))
+    assert(t.hear("Cells", ui.Moved(gx, gy + 2.0 * grid.row_h())))
+    assert(t.hear("Cells", ui.Up(gx, gy + 2.0 * grid.row_h())))
+    assert_eq(t.state.sel().rect().name(), "A5:A7")
+    // the first one, a row up
+    let (fx, fy, w, h) = draw.board(t.state, []).grips[0]
+    assert(t.hear("Cells", ui.Down(fx + w / 2.0, fy + h / 2.0, 1, ui.held(false, false, false))))
+    assert(t.hear("Cells", ui.Moved(fx + w / 2.0, fy + h / 2.0 - grid.row_h())))
+    assert(t.hear("Cells", ui.Up(fx + w / 2.0, fy + h / 2.0 - grid.row_h())))
+    assert_eq(t.state.sel().rect().name(), "A4:A7")
+    // a second tap edits, and Return goes on in the next cell
+    tap(mut t, x, y)
+    tap(mut t, x, y)
+    assert_eq(t.state.editing?.pos, Some(refs.pos(0, 4)))
+    assert(t.hear("Cells", ui.Edited("Dune", 4, 4)))
+    types(mut t, ["Enter"])
+    assert_eq(t.state.sheet().input(refs.pos(0, 4)), "Dune")
+    assert_eq(t.state.editing?.pos, Some(refs.pos(0, 5)))
+    types(mut t, ["Done"])
+    assert(t.state.editing.is_none())
+    // what is written is kept when the app is put aside
+    tap(mut t, x, y)
+    tap(mut t, x, y)
+    assert(t.hear("Cells", ui.Edited("Emma", 4, 4)))
+    assert(t.put_aside(true))
+    assert_eq(t.state.sheet().input(refs.pos(0, 4)), "Emma")
+}
+
+test "a finger points at cells for a formula, and sets a column's width" {
+    let mut t = on_phone()
+    let (x, y) = middle(t.state, refs.pos(0, 1))
+    t.state.choose(refs.pos(0, 8), refs.pos(0, 8))
+    edit.begin(mut t.state, state.InCell, Some("="))
+    tap(mut t, x, y)
+    assert_eq(t.state.editing?.text, Some("=A2"))
+    let (gx, gy, w, h) = draw.board(t.state, []).grips[1]
+    assert(t.hear("Cells", ui.Down(gx + w / 2.0, gy + h / 2.0, 1, ui.held(false, false, false))))
+    assert(t.hear("Cells", ui.Moved(gx + w / 2.0, gy + h / 2.0 + grid.row_h())))
+    assert(t.hear("Cells", ui.Up(0.0, 0.0)))
+    assert_eq(t.state.editing?.text, Some("=A2:A3"))
+    types(mut t, ["Escape"])
+    let head = draw.top_h(t.state) + 5.0
+    tap(mut t, 100.0, head)
+    let was = t.state.sheet().width(0)
+    let (gx, _, w, _) = draw.board(t.state, []).grips[0]
+    assert(t.hear("Cells", ui.Down(gx + w / 2.0, head, 1, ui.held(false, false, false))))
+    assert(t.hear("Cells", ui.Moved(gx + w / 2.0 - 30.0, head)))
+    assert(t.hear("Cells", ui.Up(0.0, 0.0)))
+    assert_eq(t.state.sheet().width(0), was - 30.0)
 }

@@ -11,7 +11,7 @@ use engine/sheet
 pub fn handle(a: state.App) -> Option[refs.Pos] {
     let r = a.sel().rect()
     let s = a.sheet()
-    if a.editing.is_some() || r.max.row + 1 == s.rows || r.max.col + 1 == s.cols { None } else { Some(r.max) }
+    if a.phone || a.editing.is_some() || r.max.row + 1 == s.rows || r.max.col + 1 == s.cols { None } else { Some(r.max) }
 }
 
 fn on_handle(a: state.App, x: Float, y: Float) -> Bool {
@@ -24,7 +24,79 @@ fn on_handle(a: state.App, x: Float, y: Float) -> Bool {
     !hidden && dx >= -8.0 && dx < 6.0 && dy >= -8.0 && dy < 6.0
 }
 
+// The block whose first and last corner a finger can take: what is chosen, or
+// what was last pointed at in the formula being written. Whole rows and
+// columns have none.
+fn corners(a: state.App) -> Option[refs.Rect] {
+    if !a.phone { return None }
+    if let Some(e) = a.editing {
+        return if e.pointed.is_some() && edit.can_point(a) { Some(refs.rect(e.point.0, e.point.1)) } else { None }
+    }
+    let (r, s) = (a.sel().rect(), a.sheet())
+    if r.rows() == s.rows || r.cols() == s.cols { None } else { Some(r) }
+}
+
+// Those of the corners in sight: where each is, its cell, and the one across.
+pub fn taken(a: state.App) -> List[((Float, Float), refs.Pos, refs.Pos)] {
+    let Some(r) = corners(a) else { return [] }
+    let s = a.sheet()
+    let (x0, y0) = grid.corner(s, a.view, r.min)
+    let (x1, y1) = grid.corner(s, a.view, r.max)
+    let sees = |x: Float, y: Float, row: Int| {
+        let top = if row < grid.first_row(s) { grid.head_h() } else { grid.strip_height(s) }
+        x >= grid.gutter() - 1.0 && x <= a.view.width && y >= top - 1.0 && y <= a.view.height
+    }
+    let first = ((x0, y0), r.min, r.max)
+    let last = ((x1 + s.width(r.max.col), y1 + grid.row_h()), r.max, r.min)
+    [first, last].filter(|c| sees(c.0.0, c.0.1, c.1.row))
+}
+
+// The right edge of the columns chosen, which a finger can move.
+pub fn edge(a: state.App) -> Option[Float] {
+    let (r, s) = (a.sel().rect(), a.sheet())
+    if !a.phone || a.editing.is_some() || r.rows() < s.rows || r.cols() == s.cols { return None }
+    let x = grid.corner(s, a.view, r.max).0 + s.width(r.max.col)
+    if x > grid.gutter() && x < a.view.width + 10.0 { Some(x) } else { None }
+}
+
+// How far from the middle of what it takes a finger may be.
+fn reach() -> Float { 20.0 }
+
+// Where a finger is a pointer: x, y, width and height of each.
+pub fn grips(a: state.App) -> List[(Float, Float, Float, Float)] {
+    let r = reach()
+    let mut out = taken(a).map(|c| (c.0.0 - r, c.0.1 - r, 2.0 * r, 2.0 * r))
+    if let Some(x) = edge(a) { out.push((x - r, 0.0, 2.0 * r, grid.head_h())) }
+    out
+}
+
+// The corner under a finger: the nearer one.
+fn grabbed(a: state.App, x: Float, y: Float) -> Option[state.Grab] {
+    let far = |c: ((Float, Float), refs.Pos, refs.Pos)| {
+        let (dx, dy) = (c.0.0 - x, c.0.1 - y)
+        dx * dx + dy * dy
+    }
+    let near = taken(a).filter(|c| (c.0.0 - x).abs() <= reach() && (c.0.1 - y).abs() <= reach()).sort_by(far)
+    let (at, cell, from) = near.first()?
+    // the finger is on the corner, and the cell is beside it
+    let into = if cell == from && at.0 > grid.corner(a.sheet(), a.view, cell).0 || cell != from && (cell.col > from.col || cell.col == from.col && cell.row > from.row) { -6.0 } else { 6.0 }
+    Some(state.Grab { from, at: (x, y), off: (at.0 + into - x, at.1 + into - y), moved: false })
+}
+
 pub fn press(mut a: state.App, x: Float, y: Float, clicks: Int, shift: Bool) {
+    if let Some(g) = grabbed(a, x, y) {
+        a.hold = state.Taking(g)
+        return
+    }
+    if let Some(at) = edge(a) && y < grid.head_h() && (x - at).abs() <= reach() {
+        let col = a.sel().rect().max.col
+        a.hold = state.Resizing(col, a.sheet().width(col), x)
+        return
+    }
+    press_cell(mut a, x, y, clicks, shift)
+}
+
+fn press_cell(mut a: state.App, x: Float, y: Float, clicks: Int, shift: Bool) {
     let s = a.sheet()
     let zone = grid.zone(s, x, y)
     let p = grid.cell_at(s, a.view, x, y, zone)
@@ -33,7 +105,7 @@ pub fn press(mut a: state.App, x: Float, y: Float, clicks: Int, shift: Bool) {
         a.hold = state.Filling(a.sel().rect())
         return
     }
-    if zone == grid.Letters && let Some(col) = grid.edge_at(s, a.view, x) {
+    if !a.phone && zone == grid.Letters && let Some(col) = grid.edge_at(s, a.view, x) {
         if clicks == 2 {
             let w = fitted(a, col)
             a.change(|mut s: sheet.Sheet| s.set_width(col, w))
@@ -47,6 +119,8 @@ pub fn press(mut a: state.App, x: Float, y: Float, clicks: Int, shift: Bool) {
         if zone == grid.Gutter { edit.point_at(mut a, refs.pos(0, p.row), refs.pos(last.col, p.row)) } else { edit.point_at(mut a, p, p) }
         return
     }
+    // a finger edits what it has chosen by a second tap, however late
+    let again = a.phone && a.editing.is_none() && a.sel().rect() == refs.cell(p)
     edit.settle(mut a)
     a.tab_from = None
     let from = a.sel().active
@@ -62,7 +136,7 @@ pub fn press(mut a: state.App, x: Float, y: Float, clicks: Int, shift: Bool) {
         },
         _ => {
             a.choose(if shift { from } else { p }, p)
-            if clicks == 2 { edit.begin(mut a, state.InCell, None) } else { a.hold = state.Selecting }
+            if clicks == 2 || again { edit.begin(mut a, state.InCell, None) } else { a.hold = state.Selecting }
         },
     }
 }
@@ -92,10 +166,25 @@ pub fn drag(mut a: state.App, x: Float, y: Float) {
             a.blocks = map()
             return
         },
+        state.Taking(g) => {
+            take(mut a, g, x, y)
+            return
+        },
         state.Nothing => { return },
     }
     // Past the edge, the grid scrolls to what the pointer is over.
     if x < grid.gutter() || x > a.view.width || y < grid.strip_height(s) || y > a.view.height { a.reveal(to) }
+}
+
+// The corner follows the finger, and near an edge the grid goes on under it.
+fn take(mut a: state.App, g: state.Grab, x: Float, y: Float) {
+    if !g.moved && (x - g.at.0).abs() + (y - g.at.1).abs() < 5.0 { return }
+    a.hold = state.Taking({ g with moved: true })
+    let s = a.sheet()
+    let push = |at: Float, low: Float, high: Float| if at < low { -10.0 } else if at > high { 10.0 } else { 0.0 }
+    a.scroll(push(x, grid.gutter() + 12.0, a.view.width - 24.0), push(y, grid.strip_height(s) + 8.0, a.view.height - 24.0))
+    let p = grid.cell_at(s, a.view, grid.most(x + g.off.0, grid.gutter()), y + g.off.1, grid.Body)
+    if a.editing.is_some() { edit.point_at(mut a, g.from, p) } else { a.choose(g.from, p) }
 }
 
 pub fn release(mut a: state.App) {
@@ -108,6 +197,11 @@ pub fn release(mut a: state.App) {
                 a.change(|mut s: sheet.Sheet| s.fill(src, dst))
                 a.choose(dst.min, dst.max)
             }
+        },
+        // it was a tap, on the cell that is there
+        state.Taking(g) if !g.moved => {
+            press_cell(mut a, g.at.0, g.at.1, 1, false)
+            a.hold = state.Nothing
         },
         state.Resizing(col, from, _) => {
             let to = a.sheet().width(col)

@@ -2,3 +2,10 @@
 name = "tables"
 version = "0.1.0"
 description = "A spreadsheet: formulas, formats, CSV and an MCP server"
+
+# as an app for iPhone and iPad
+[app]
+name = "Tables"
+id = "org.limen-lang.tables"
+icon = "../assets/icon.png"
+version = "0.1"
